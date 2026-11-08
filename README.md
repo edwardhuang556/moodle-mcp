@@ -8,7 +8,7 @@
 |---|---|---|
 | `list_courses()` | 列出修課清單與 course_id | `core_webservice_get_site_info`、`core_enrol_get_users_courses` |
 | `list_materials(course_id)` | 依章節列出模組與檔案(檔名、fileurl、大小、修改時間) | `core_course_get_contents` |
-| `read_file(file_url, page=1)` | 下載 PDF / PPTX / DOCX 轉文字,每頁約 15000 字元,附總頁數;記憶體 LRU 快取約 50MB | (pluginfile 下載) |
+| `read_file(file_url, page=1)` | 下載 PDF / PPTX / PPSX / DOCX 轉文字,每頁約 15000 字元,附總頁數;記憶體 LRU 快取約 50MB | (pluginfile 下載) |
 | `list_assignments(course_id=None)` | 作業與截止時間(Asia/Taipei) | `mod_assign_get_assignments` |
 | `upcoming_events(days=14)` | 未來 N 天的待辦事件 | `core_calendar_get_action_events_by_timesort` |
 

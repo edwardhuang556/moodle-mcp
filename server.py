@@ -214,6 +214,19 @@ def _cache_put(key: str, value: tuple[str, str]) -> None:
         _cache_bytes -= len(old[1].encode())
 
 
+def _ppsx_to_pptx(data: bytes) -> bytes:
+    """A .ppsx is a .pptx with a different main content type; patch it so python-pptx accepts it."""
+    import zipfile
+    src, out = zipfile.ZipFile(io.BytesIO(data)), io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            content = src.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                content = content.replace(b"slideshow.main+xml", b"presentation.main+xml")
+            dst.writestr(item, content)
+    return out.getvalue()
+
+
 def _extract(filename: str, data: bytes) -> str | None:
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext == "pdf":
@@ -221,8 +234,10 @@ def _extract(filename: str, data: bytes) -> str | None:
         reader = PdfReader(io.BytesIO(data))
         return "\n\n".join(f"--- 第 {i} 頁 ---\n{p.extract_text() or ''}"
                            for i, p in enumerate(reader.pages, 1))
-    if ext == "pptx":
+    if ext in ("pptx", "ppsx"):
         from pptx import Presentation
+        if ext == "ppsx":
+            data = _ppsx_to_pptx(data)
         out = []
         for i, slide in enumerate(Presentation(io.BytesIO(data)).slides, 1):
             texts = [sh.text_frame.text for sh in slide.shapes if sh.has_text_frame and sh.text_frame.text]
@@ -260,7 +275,7 @@ def _normalize_url(file_url: str) -> tuple[str, str]:
 @mcp.tool()
 @safe_tool
 async def read_file(file_url: str, page: int = 1) -> str:
-    """下載 Moodle 檔案並轉成文字(PDF/PPTX/DOCX),每頁約 15000 字元。file_url 用 list_materials 給的網址。"""
+    """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX),每頁約 15000 字元。file_url 用 list_materials 給的網址。"""
     clean, download = _normalize_url(file_url)
     if not MOODLE_TOKEN:
         raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
@@ -269,7 +284,7 @@ async def read_file(file_url: str, page: int = 1) -> str:
     if cached is None:
         from urllib.parse import unquote
         filename = unquote(filename)
-        if filename.lower().rsplit(".", 1)[-1] not in ("pdf", "pptx", "docx"):
+        if filename.lower().rsplit(".", 1)[-1] not in ("pdf", "pptx", "ppsx", "docx"):
             return f"不支援轉文字的格式:{filename}\n連結:{clean}"
         try:
             async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
