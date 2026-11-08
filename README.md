@@ -1,0 +1,48 @@
+# moodle-mcp
+
+讓 Claude 透過遠端 MCP(streamable HTTP)**唯讀**存取成大 Moodle 的課程、講義、作業與行事曆。
+
+## Tools
+
+| Tool | 說明 | 使用的 wsfunction |
+|---|---|---|
+| `list_courses()` | 列出修課清單與 course_id | `core_webservice_get_site_info`、`core_enrol_get_users_courses` |
+| `list_materials(course_id)` | 依章節列出模組與檔案(檔名、fileurl、大小、修改時間) | `core_course_get_contents` |
+| `read_file(file_url, page=1)` | 下載 PDF / PPTX / DOCX 轉文字,每頁約 15000 字元,附總頁數;記憶體 LRU 快取約 50MB | (pluginfile 下載) |
+| `list_assignments(course_id=None)` | 作業與截止時間(Asia/Taipei) | `mod_assign_get_assignments` |
+| `upcoming_events(days=14)` | 未來 N 天的待辦事件 | `core_calendar_get_action_events_by_timesort` |
+
+## 安全設計
+
+- `MOODLE_TOKEN`、`MCP_SECRET` 只從環境變數(或本機 `.env`)讀取,不寫在程式碼裡,`.env` 已被 `.gitignore` 排除。
+- MCP endpoint 是 `/mcp/<MCP_SECRET>`;另外只有 `/health`(回 200、空內容),其他路徑一律 404。
+- 關閉 access log、把 httpx 的 log 調到 WARNING,避免 secret 或 token 出現在 log。
+- 呼叫 Moodle REST 用 POST,token 不會出現在 URL;所有錯誤訊息回傳前會遮蔽 token 與 secret。
+- `read_file` 只接受 `https://moodle.ncku.edu.tw/` 的 pluginfile 網址,不跟隨轉址。
+- wsfunction 有白名單,只允許上表的唯讀 function。
+
+## 本機執行
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env      # 填入 MOODLE_TOKEN 與 MCP_SECRET
+.venv/bin/python test_moodle.py   # 檢查各 wsfunction 是否可用
+.venv/bin/python server.py        # http://localhost:8000/mcp/<MCP_SECRET>
+```
+
+產生 secret:`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`
+
+MOODLE_TOKEN 取得方式:Moodle → 偏好設定 → 安全性金鑰 → 「Moodle mobile web service」。
+
+## 部署到 Render
+
+1. 用這個 repo 建立 Web Service(Free),或使用 `render.yaml` Blueprint。
+2. 在 Environment 設定 `MOODLE_TOKEN`、`MCP_SECRET`。
+3. 在 claude.ai → 設定 → 連接器 → 新增自訂連接器,URL 填 `https://<服務名稱>.onrender.com/mcp/<MCP_SECRET>`。
+
+## Token 外洩時
+
+1. Moodle → 偏好設定 → 安全性金鑰 → 對該金鑰按「歸零」。
+2. 把新的 token 更新到 Render 的環境變數(Render 會自動重新部署)。
+3. 如果是 `MCP_SECRET` 外洩:產生新的,更新 Render 環境變數,並在 claude.ai 更新連接器 URL。

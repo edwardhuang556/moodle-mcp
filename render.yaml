@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: moodle-mcp
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: MOODLE_TOKEN
+        sync: false
+      - key: MCP_SECRET
+        sync: false
