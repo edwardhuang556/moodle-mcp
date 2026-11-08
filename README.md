@@ -8,8 +8,12 @@
 |---|---|---|
 | `list_courses()` | 列出修課清單與 course_id | `core_webservice_get_site_info`、`core_enrol_get_users_courses` |
 | `list_materials(course_id)` | 依章節列出模組與檔案(檔名、fileurl、大小、修改時間) | `core_course_get_contents` |
-| `read_file(file_url, page=1)` | 下載 PDF / PPTX / PPSX / DOCX 轉文字,每頁約 15000 字元,附總頁數;記憶體 LRU 快取約 50MB | (pluginfile 下載) |
-| `list_assignments(course_id=None)` | 作業與截止時間(Asia/Taipei) | `mod_assign_get_assignments` |
+| `read_file(file_url, page=1)` | 下載 PDF / PPTX / PPSX / DOCX 轉文字,每頁約 15000 字元,附總頁數;掃描檔或抽不到文字時會提示;記憶體 LRU 快取約 50MB | (pluginfile 下載) |
+| `list_assignments(course_id=None)` | 作業、截止時間(Asia/Taipei)與已交/未交 | `mod_assign_get_assignments`、`mod_assign_get_submission_status` |
+| `submission_status(assign_id)` | 單一作業的繳交時間、是否遲交、評分狀態、分數、老師回饋 | `mod_assign_get_submission_status` |
+| `grades_overview()` | 每門課目前總成績 | `gradereport_overview_get_course_grades` |
+| `course_grades(course_id)` | 每個成績項目的分數/滿分、百分比、權重、老師回饋 | `gradereport_user_get_grade_items` |
+| `announcements(course_id=None, limit=10)` | 公告區最新討論串(標題、發文者、時間、內文) | `mod_forum_get_forums_by_courses`、`mod_forum_get_forum_discussions` |
 | `upcoming_events(days=14)` | 未來 N 天的待辦事件 | `core_calendar_get_action_events_by_timesort` |
 
 ## 安全設計

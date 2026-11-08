@@ -38,6 +38,28 @@ async def main():
     await check("core_calendar_get_action_events_by_timesort",
                 server.call("core_calendar_get_action_events_by_timesort",
                             timesortfrom=now, timesortto=now + 14 * 86400, limitnum=5))
+    # ---- grades / forum / submission ----
+    await check("gradereport_overview_get_course_grades",
+                server.call("gradereport_overview_get_course_grades"))
+    if course_id and info:
+        await check("gradereport_user_get_grade_items",
+                    server.call("gradereport_user_get_grade_items", courseid=course_id, userid=info["userid"]))
+        forums = await check("mod_forum_get_forums_by_courses",
+                             server.call("mod_forum_get_forums_by_courses", courseids=[course_id]))
+        news = [f for f in forums or [] if f.get("type") == "news"]
+        if news:
+            await check("mod_forum_get_forum_discussions",
+                        server.call("mod_forum_get_forum_discussions", forumid=news[0]["id"],
+                                    sortorder=1, page=0, perpage=3))
+        else:
+            ROWS.append(("mod_forum_get_forum_discussions", "⏭ 略過", "找不到公告區"))
+        assigns = await server.call("mod_assign_get_assignments", courseids=[course_id])
+        alist = [a for c in assigns.get("courses", []) for a in c.get("assignments", [])]
+        if alist:
+            await check("mod_assign_get_submission_status",
+                        server.call("mod_assign_get_submission_status", assignid=alist[0]["id"]))
+        else:
+            ROWS.append(("mod_assign_get_submission_status", "⏭ 略過", "沒有作業"))
     print("| wsfunction | 結果 | 說明 |\n|---|---|---|")
     for r in ROWS:
         print(f"| {r[0]} | {r[1]} | {r[2]} |")
