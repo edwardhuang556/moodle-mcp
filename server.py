@@ -141,13 +141,19 @@ def fmt_size(n) -> str:
         n /= 1024
 
 
-def html_to_text(html: str | None) -> str:
-    """Strip Moodle HTML to readable plain text."""
+def html_to_text(html: str | None, keep_links: bool = False) -> str:
+    """Strip Moodle HTML to readable plain text (optionally keeping link/image URLs)."""
     import html as htmllib
     import re
     if not html:
         return ""
     s = re.sub(r"(?is)<(script|style).*?</\1>", "", html)
+    if keep_links:
+        def _a(m):
+            href, text = m.group(1), re.sub(r"<[^>]+>", "", m.group(2)).strip()
+            return f"{text} ({href})" if text and text != href else href
+        s = re.sub(r'(?is)<a\s[^>]*?href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)</a>', _a, s)
+        s = re.sub(r'(?is)<img\s[^>]*?src\s*=\s*["\']([^"\']+)["\'][^>]*>', r"[圖片: \1]", s)
     s = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|tr)>", "\n", s)
     s = re.sub(r"(?i)<li[^>]*>", "• ", s)
     s = htmllib.unescape(re.sub(r"<[^>]+>", "", s)).replace("\xa0", " ")
@@ -395,7 +401,7 @@ def _submission_label(status: dict | Exception | None) -> str:
 @mcp.tool()
 @safe_tool
 async def list_assignments(course_id: int | None = None) -> str:
-    """列出作業、截止時間(Asia/Taipei)與已交/未交狀態。不給 course_id 則列出所有課程的作業。"""
+    """列出作業、截止時間(Asia/Taipei)與已交/未交狀態。不給 course_id 則列出所有課程的作業。題目內容用 get_assignment 讀。"""
     params = {"courseids": [course_id]} if course_id else {}
     data = await call("mod_assign_get_assignments", **params)
     all_assigns = [a for c in data.get("courses", []) for a in c.get("assignments") or []]
@@ -415,6 +421,43 @@ async def list_assignments(course_id: int | None = None) -> str:
             lines.append(f"- [{a['id']}] {a.get('name')}|截止:{fmt_time(a.get('duedate'))}"
                          f"|最後期限:{fmt_time(a.get('cutoffdate'))}|{_submission_label(status.get(a['id']))}")
     return "\n".join(lines).strip() or "沒有找到作業。"
+
+
+def _file_lines(files: list | None) -> list[str]:
+    """Same shape as list_materials so the fileurl can be passed straight to read_file."""
+    return [f"- {f.get('filename')} | {fmt_size(f.get('filesize'))} | {fmt_time(f.get('timemodified'))}\n"
+            f"    {f.get('fileurl')}" for f in files or [] if f.get("filename") not in (None, ".")]
+
+
+@mcp.tool()
+@safe_tool
+async def get_assignment(assign_id: int) -> str:
+    """讀取作業頁面的題目:說明文字(保留連結)、題目附件、說明內嵌檔案;Moodle 4.x 另含繳交時說明。附件 fileurl 可直接交給 read_file。"""
+    courses = await my_courses()
+    data = await call("mod_assign_get_assignments", courseids=list(courses))
+    found = [(c, a) for c in data.get("courses", []) for a in c.get("assignments") or [] if a["id"] == assign_id]
+    if not found:
+        return (f"⚠️ 找不到作業 {assign_id}:它不在你修的課程裡,或 ID 有誤。"
+                "請用 list_assignments 查作業 ID(每行開頭的 [數字])。")
+    c, a = found[0]
+    out = [f"# {a.get('name')}",
+           f"課程:{c.get('fullname')}|作業 ID:{a['id']}|頁面:https://{MOODLE_HOST}/mod/assign/view.php?id={a.get('cmid')}",
+           f"開放繳交:{fmt_time(a.get('allowsubmissionsfromdate'))}|截止:{fmt_time(a.get('duedate'))}"
+           f"|最後期限:{fmt_time(a.get('cutoffdate'))}", "", "## 題目說明"]
+    intro = html_to_text(a.get("intro"), keep_links=True)
+    out.append(intro or "⚠️ 題目說明是空的。可能老師沒有寫在說明欄、題目放在附件裡,"
+               "或作業設定為「開放繳交後才顯示說明」而目前還沒開放。")
+    if "activity" in a:  # Moodle 4.x only
+        out += ["", "## 繳交時顯示的說明(activity)",
+                html_to_text(a.get("activity"), keep_links=True) or "(空)"]
+    for title, key in (("題目附件", "introattachments"), ("說明內嵌檔案", "introfiles"),
+                       ("繳交時說明的附件", "activityattachments")):
+        lines = _file_lines(a.get(key))
+        if lines:
+            out += ["", f"## {title}(可用 read_file 讀取)"] + lines
+    if not intro and not any(a.get(k) for k in ("introattachments", "introfiles", "activity", "activityattachments")):
+        out += ["", "⚠️ 這份作業沒有任何說明文字或附件可讀,請到作業頁面確認。"]
+    return "\n".join(out)
 
 
 @mcp.tool()
