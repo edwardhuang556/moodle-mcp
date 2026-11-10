@@ -559,6 +559,35 @@ async def upcoming_events(days: int = 14) -> str:
     return "\n".join(lines)
 
 
+async def _attendance_pages() -> dict[int, tuple[str, str, str]]:
+    """attendance instance id -> (course name, activity name, view.php URL). Read-only."""
+    names = await my_courses()
+    contents = await gather_limited(call("core_course_get_contents", courseid=cid) for cid in names)
+    pages = {}
+    for cid, secs in zip(names, contents):
+        if isinstance(secs, Exception):
+            continue
+        for sec in secs:
+            for m in sec.get("modules") or []:
+                if m.get("modname") == "attendance":
+                    url = m.get("url") or f"https://{MOODLE_HOST}/mod/attendance/view.php?id={m['id']}"
+                    pages[int(m["instance"])] = (names[cid], m.get("name", "點名"), url)
+    return pages
+
+
+@mcp.tool()
+@safe_tool
+async def attendance_links() -> str:
+    """列出每門課「點名」活動頁面的直接連結(用瀏覽器打開即可簽到或看整學期出缺席紀錄)。"""
+    pages = await _attendance_pages()
+    if not pages:
+        return "你的課程裡沒有找到點名活動。"
+    lines = ["各課程點名頁面(可加到手機主畫面當捷徑):"]
+    for course, name, url in sorted(pages.values()):
+        lines.append(f"- {course}|{name}\n    {url}")
+    return "\n".join(lines)
+
+
 async def _my_attendance_status(session_id: int, uid: int) -> str:
     """Only my own status is extracted; the session payload may contain the whole class."""
     try:
@@ -584,8 +613,10 @@ async def attendance_today() -> str:
     if isinstance(data, dict):
         data = data.get("courses") or []
     lines = []
+    pages = await _attendance_pages() if data else {}
     for c in data or []:
         for inst in c.get("attendance_instances") or []:
+            link = pages.get(int(inst.get("id") or 0), ("", "", ""))[2]
             for s in inst.get("today_sessions") or []:
                 start, dur = int(s.get("sessdate") or 0), int(s.get("duration") or 0)
                 end = datetime.fromtimestamp(start + dur, TZ).strftime("%H:%M") if start else "?"
@@ -596,7 +627,8 @@ async def attendance_today() -> str:
                     f"|{'老師已點名' if int(s.get('lasttaken') or 0) else '老師尚未點名'}"
                     f"|{'開放自行簽到' if int(s.get('studentscanmark') or 0) else '不開放自行簽到'}\n"
                     f"    我的狀態:{await _my_attendance_status(int(s['id']), uid)}"
-                    + (f"\n    說明:{desc[:200]}" if desc else ""))
+                    + (f"\n    說明:{desc[:200]}" if desc else "")
+                    + (f"\n    點名頁面:{link}" if link else ""))
     return "今天有點名的場次:\n" + "\n".join(lines) if lines else "今天沒有任何點名場次。"
 
 

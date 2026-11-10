@@ -15,6 +15,7 @@
 | `course_grades(course_id)` | 每個成績項目的分數/滿分、百分比、權重、老師回饋 | `gradereport_user_get_grade_items` |
 | `announcements(course_id=None, limit=10)` | 公告區最新討論串(標題、發文者、時間、內文) | `mod_forum_get_forums_by_courses`、`mod_forum_get_forum_discussions` |
 | `attendance_today()` | 今天有點名的場次、老師是否已點名、我自己的出缺席狀態(需另設 `ATTENDANCE_TOKEN`) | `mod_attendance_get_courses_with_today_sessions`、`mod_attendance_get_session` |
+| `attendance_links()` | 每門課「點名」活動頁面的直接連結(可做成手機捷徑,打開即可簽到或看整學期紀錄) | `core_course_get_contents` |
 | `upcoming_events(days=14)` | 未來 N 天的待辦事件 | `core_calendar_get_action_events_by_timesort` |
 
 ## 安全設計
