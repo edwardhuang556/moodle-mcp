@@ -60,6 +60,12 @@ async def main():
                         server.call("mod_assign_get_submission_status", assignid=alist[0]["id"]))
         else:
             ROWS.append(("mod_assign_get_submission_status", "⏭ 略過", "沒有作業"))
+    if server.ATTENDANCE_TOKEN and info:
+        await check("mod_attendance_get_courses_with_today_sessions (attendance token)",
+                    server.call("mod_attendance_get_courses_with_today_sessions", attendance=True,
+                                userid=info["userid"]))
+    else:
+        ROWS.append(("mod_attendance_* (attendance token)", "⏭ 略過", "ATTENDANCE_TOKEN 未設定"))
     print("| wsfunction | 結果 | 說明 |\n|---|---|---|")
     for r in ROWS:
         print(f"| {r[0]} | {r[1]} | {r[2]} |")

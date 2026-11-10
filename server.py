@@ -41,6 +41,12 @@ ALLOWED_FUNCTIONS = frozenset({
     "mod_forum_get_forum_discussions",
     "mod_assign_get_submission_status",
 })
+# The separate attendance-service token may only call these (it also grants write functions
+# such as mod_attendance_update_user_status, which must never be used).
+ATTENDANCE_FUNCTIONS = frozenset({
+    "mod_attendance_get_courses_with_today_sessions",
+    "mod_attendance_get_session",
+})
 
 def _load_dotenv(path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")) -> None:
     """Local dev only: load KEY=VALUE lines from .env without overriding real env vars."""
@@ -54,6 +60,7 @@ def _load_dotenv(path: str = os.path.join(os.path.dirname(os.path.abspath(__file
 _load_dotenv()
 MOODLE_TOKEN = os.environ.get("MOODLE_TOKEN", "").strip()
 MCP_SECRET = os.environ.get("MCP_SECRET", "").strip()
+ATTENDANCE_TOKEN = os.environ.get("ATTENDANCE_TOKEN", "").strip()
 
 # httpx logs full request URLs (which may contain the token) at INFO level.
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -63,7 +70,7 @@ log = logging.getLogger("moodle-mcp")
 
 def redact(text: object) -> str:
     s = str(text)
-    for secret in (MOODLE_TOKEN, MCP_SECRET):
+    for secret in (MOODLE_TOKEN, MCP_SECRET, ATTENDANCE_TOKEN):
         if secret:
             s = s.replace(secret, "***")
     return s
@@ -85,13 +92,16 @@ def _flatten(prefix: str, value, out: list[tuple[str, str]]) -> None:
         out.append((prefix, str(int(value)) if isinstance(value, bool) else str(value)))
 
 
-async def call(wsfunction: str, **params):
-    if wsfunction not in ALLOWED_FUNCTIONS:
+async def call(wsfunction: str, *, attendance: bool = False, **params):
+    """Call a whitelisted read-only wsfunction with the mobile token (or the attendance token)."""
+    allowed, token, env = ((ATTENDANCE_FUNCTIONS, ATTENDANCE_TOKEN, "ATTENDANCE_TOKEN") if attendance
+                           else (ALLOWED_FUNCTIONS, MOODLE_TOKEN, "MOODLE_TOKEN"))
+    if wsfunction not in allowed:
         raise MoodleError(f"{wsfunction} 不在唯讀白名單內,拒絕呼叫")
-    if not MOODLE_TOKEN:
-        raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
+    if not token:
+        raise MoodleError(f"伺服器尚未設定 {env} 環境變數")
     data: list[tuple[str, str]] = [
-        ("wstoken", MOODLE_TOKEN), ("wsfunction", wsfunction), ("moodlewsrestformat", "json")]
+        ("wstoken", token), ("wsfunction", wsfunction), ("moodlewsrestformat", "json")]
     _flatten("", params, data)
     try:
         async with httpx.AsyncClient(timeout=30) as client:
@@ -112,7 +122,7 @@ async def call(wsfunction: str, **params):
                 f"學校的 Moodle 沒有開放 {wsfunction} 給這個 token(accessexception)。"
                 f"這是校方 web service 權限設定,無法從這裡解決。原始訊息:{msg}")
         if code == "invalidtoken":
-            raise MoodleError("Moodle token 無效或已被重設,請更新 MOODLE_TOKEN")
+            raise MoodleError(f"Moodle token 無效或已被重設,請更新 {env}")
         raise MoodleError(f"Moodle 錯誤 {code}:{msg}")
     return result
 
@@ -547,6 +557,47 @@ async def upcoming_events(days: int = 14) -> str:
         course = (e.get("course") or {}).get("fullname", "")
         lines.append(f"- {fmt_time(e.get('timesort') or e.get('timestart'))}|{e.get('name')}|{course}")
     return "\n".join(lines)
+
+
+async def _my_attendance_status(session_id: int, uid: int) -> str:
+    """Only my own status is extracted; the session payload may contain the whole class."""
+    try:
+        sess = await call("mod_attendance_get_session", attendance=True, sessionid=session_id)
+    except MoodleError as e:
+        return f"查不到({redact(e)[:60]})"
+    statuses = {int(s["id"]): s for s in sess.get("statuses") or [] if "id" in s}
+    mine = [x for x in sess.get("attendance_log") or [] if int(x.get("studentid", -1)) == uid]
+    if not mine:
+        return "尚無紀錄"
+    st = statuses.get(int(mine[-1].get("statusid", -1)), {})
+    label = st.get("description") or st.get("acronym") or f"狀態 {mine[-1].get('statusid')}"
+    remarks = html_to_text(mine[-1].get("remarks"))
+    return label + (f"(備註:{remarks})" if remarks else "")
+
+
+@mcp.tool()
+@safe_tool
+async def attendance_today() -> str:
+    """列出今天有點名的課程與場次:時間、老師是否已點名、能否自行簽到,以及我的出缺席狀態(查得到時)。"""
+    uid = await my_userid()
+    data = await call("mod_attendance_get_courses_with_today_sessions", attendance=True, userid=uid)
+    if isinstance(data, dict):
+        data = data.get("courses") or []
+    lines = []
+    for c in data or []:
+        for inst in c.get("attendance_instances") or []:
+            for s in inst.get("today_sessions") or []:
+                start, dur = int(s.get("sessdate") or 0), int(s.get("duration") or 0)
+                end = datetime.fromtimestamp(start + dur, TZ).strftime("%H:%M") if start else "?"
+                desc = html_to_text(s.get("description"))
+                lines.append(
+                    f"- {c.get('fullname') or c.get('shortname')}|{inst.get('name')}\n"
+                    f"    時間:{fmt_time(start)} ~ {end}"
+                    f"|{'老師已點名' if int(s.get('lasttaken') or 0) else '老師尚未點名'}"
+                    f"|{'開放自行簽到' if int(s.get('studentscanmark') or 0) else '不開放自行簽到'}\n"
+                    f"    我的狀態:{await _my_attendance_status(int(s['id']), uid)}"
+                    + (f"\n    說明:{desc[:200]}" if desc else ""))
+    return "今天有點名的場次:\n" + "\n".join(lines) if lines else "今天沒有任何點名場次。"
 
 
 @mcp.custom_route("/health", methods=["GET", "HEAD"])

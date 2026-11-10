@@ -14,6 +14,7 @@
 | `grades_overview()` | 每門課目前總成績 | `gradereport_overview_get_course_grades` |
 | `course_grades(course_id)` | 每個成績項目的分數/滿分、百分比、權重、老師回饋 | `gradereport_user_get_grade_items` |
 | `announcements(course_id=None, limit=10)` | 公告區最新討論串(標題、發文者、時間、內文) | `mod_forum_get_forums_by_courses`、`mod_forum_get_forum_discussions` |
+| `attendance_today()` | 今天有點名的場次、老師是否已點名、我自己的出缺席狀態(需另設 `ATTENDANCE_TOKEN`) | `mod_attendance_get_courses_with_today_sessions`、`mod_attendance_get_session` |
 | `upcoming_events(days=14)` | 未來 N 天的待辦事件 | `core_calendar_get_action_events_by_timesort` |
 
 ## 安全設計
@@ -24,6 +25,7 @@
 - 呼叫 Moodle REST 用 POST,token 不會出現在 URL;所有錯誤訊息回傳前會遮蔽 token 與 secret。
 - `read_file` 只接受 `https://moodle.ncku.edu.tw/` 的 pluginfile 網址,不跟隨轉址。
 - wsfunction 有白名單,只允許上表的唯讀 function。
+- `ATTENDANCE_TOKEN`(點名 web service 金鑰,選用)有自己獨立的白名單,只能呼叫兩個讀取 function;這個 service 本身含有 `mod_attendance_update_user_status` 等寫入 function,程式不會、也不能呼叫。`get_session` 可能回傳全班資料,程式只取出自己的那一筆。
 
 ## 本機執行
 
@@ -42,11 +44,12 @@ MOODLE_TOKEN 取得方式:Moodle → 偏好設定 → 安全性金鑰 → 「Moo
 ## 部署到 Render
 
 1. 用這個 repo 建立 Web Service(Free),或使用 `render.yaml` Blueprint。
-2. 在 Environment 設定 `MOODLE_TOKEN`、`MCP_SECRET`。
+2. 在 Environment 設定 `MOODLE_TOKEN`、`MCP_SECRET`,選用 `ATTENDANCE_TOKEN`。
 3. 在 claude.ai → 設定 → 連接器 → 新增自訂連接器,URL 填 `https://<服務名稱>.onrender.com/mcp/<MCP_SECRET>`。
 
 ## Token 外洩時
 
 1. Moodle → 偏好設定 → 安全性金鑰 → 對該金鑰按「歸零」。
 2. 把新的 token 更新到 Render 的環境變數(Render 會自動重新部署)。
-3. 如果是 `MCP_SECRET` 外洩:產生新的,更新 Render 環境變數,並在 claude.ai 更新連接器 URL。
+3. `ATTENDANCE_TOKEN` 外洩時同樣到安全性金鑰頁面,對點名服務那把金鑰按「歸零」並更新 Render。
+4. 如果是 `MCP_SECRET` 外洩:產生新的,更新 Render 環境變數,並在 claude.ai 更新連接器 URL。
