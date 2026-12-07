@@ -8,7 +8,7 @@
 |---|---|---|
 | `list_courses()` | 列出修課清單與 course_id | `core_webservice_get_site_info`、`core_enrol_get_users_courses` |
 | `list_materials(course_id)` | 依章節列出模組與檔案(檔名、大小、日期、網址)。網址是精簡可讀版(去掉 `/webservice`、`?forcedownload=1`、百分比編碼),可直接給 `read_file` / `view_page`;名稱裡的 `&amp;` 等 HTML 實體會解碼 | `core_course_get_contents` |
-| `read_file(file_url, page=1, pages=None)` | 下載 PDF / PPTX / PPSX / DOCX 轉文字,每段約 15000 字元(在頁與頁之間切段,並標示涵蓋頁碼);給 `pages`(如 `"12-15"`)則只回傳那幾頁。開頭列出哪些頁有圖片/圖表、手寫內容(文字抽不到或只有 OCR 亂碼),以及**文字可能有誤**的頁(數學字型缺 ToUnicode 造成 `½MR²`→`" # 𝑀𝑅#`、中文字型對照壞掉變成罕見字元亂碼),該頁也會標 `[⚠️ 本頁文字可能有誤…]`;掃描檔會提示改用 `view_page`;記憶體 LRU 快取約 50MB | (pluginfile 下載) |
+| `read_file(file_url, page=1, pages=None)` | 下載 PDF / PPTX / PPSX / DOCX 轉文字,每段約 15000 字元(在頁與頁之間切段,並標示涵蓋頁碼);給 `pages`(如 `"12-15"`)則只回傳那幾頁。開頭列出哪些頁有圖片/圖表、手寫內容(文字抽不到或只有 OCR 亂碼),以及**文字可能有誤**的頁(數學字型缺 ToUnicode 造成 `½MR²`→`" # 𝑀𝑅#`、中文字型對照壞掉變成罕見字元亂碼、MathType/方程式編輯器的公式);PDF 文字依座標重組成行(零散片段合併、左右兩欄分開輸出),該頁也會標 `[⚠️ 本頁文字可能有誤…]`;掃描檔會提示改用 `view_page`;記憶體 LRU 快取約 50MB | (pluginfile 下載) |
 | `view_page(file_url, pages="1")` | 以圖片看檔案,`pages` 可給 `"3"`、`"3-5"`、`"2,4,7"`,一次最多 5 頁。PDF 會先裁掉白邊再渲染成 JPEG(長邊 1280px,約 1.2–1.6k tokens/頁;圖表、公式、手寫、掃描檔都看得到);PPTX/PPSX 回傳投影片內嵌圖片(單次最多 8 張,透明背景轉白底);png/jpg 等圖片檔直接回傳。原始檔另有約 80MB LRU 快取 | (pluginfile 下載) |
 | `list_assignments(course_id=None)` | 作業、截止時間(Asia/Taipei)與已交/未交 | `mod_assign_get_assignments`、`mod_assign_get_submission_status` |
 | `get_assignment(assign_id)` | 作業題目:說明文字(保留連結)、題目附件、內嵌檔案;Moodle 4.x 另含繳交時說明;以及我的繳交狀態(是否已交、繳交時間、遲交、評分狀態、分數、老師回饋)。附件可直接用 `read_file` / `view_page` 讀 | `mod_assign_get_assignments`、`mod_assign_get_submission_status` |

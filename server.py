@@ -396,25 +396,116 @@ def _ok_char(cp: int) -> bool:
             or 0x1F000 <= cp < 0x1FB00)
 
 
-def _pdf_page_garbled(pg) -> bool:
-    """Text that extracted wrongly because a font lacks a proper ToUnicode map:
+EQ_FONT = re.compile(r"Symbol|MT-?Extra|Math|^CM(MI|SY|EX)|Euclid|Italic", re.I)
+
+
+def _columns_to_lines(rows: list[list]) -> list[str]:
+    """Rows of [x0, x1, text] segments -> lines. When many rows split at the same x (two code
+    boxes side by side, formula on the left and its explanation on the right), print the left
+    column before the right one instead of interleaving them row by row. A row that crosses the
+    gutter (a title, a full-width sentence) ends the two-column stretch."""
+    from collections import Counter
+    def join(segs):
+        return "   ".join(sg[2].strip() for sg in segs)
+    starts = Counter(round(sg[0] / 10) * 10 for row in rows if len(row) > 1 for sg in row[1:])
+    if not starts or starts.most_common(1)[0][1] < 3:
+        return [join(row) for row in rows]
+    gutter = starts.most_common(1)[0][0] - 5
+    out: list[str] = []
+    left: list[str] = []
+    right: list[str] = []
+    for row in rows:
+        if any(sg[0] < gutter < sg[1] for sg in row):
+            out += left + right + [join(row)]
+            left, right = [], []
+            continue
+        lpart = [sg for sg in row if sg[0] < gutter]
+        rpart = [sg for sg in row if sg[0] >= gutter]
+        if lpart:
+            left.append(join(lpart))
+        if rpart:
+            right.append(join(rpart))
+    return out + left + right
+
+
+def _is_pua_or_space(t: str) -> bool:
+    return all(c.isspace() or 0xE000 <= ord(c) < 0xF900 for c in t)
+
+
+def _pdf_page_text(pg) -> tuple[str, bool]:
+    """(text, garbled) for one PDF page.
+
+    Text is rebuilt line by line from spans: spans whose vertical center falls inside a line's
+    main text band join that line, ordered by x. Some PDFs (equation editors, slides exported
+    from PowerPoint) place every symbol or word as its own span, even in reverse order; plain
+    get_text() then prints one symbol per line. Sub/superscripts stay on their line.
+
+    garbled = text that probably extracted wrongly, for a ⚠️ mark:
     - math fonts whose glyphs come out as ! " # $ (e.g. ½MR² -> '" # 𝑀𝑅#')
     - characters from scripts that don't belong (Chinese -> 'ᥦ౪㌶㐨㎈⛣')
-    - words made almost entirely of Latin Extended letters ('Displacement' -> 'ŝƐƉůĂĐĞŵĞŶƚ')"""
+    - words made almost entirely of Latin Extended letters ('Displacement' -> 'ŝƐƉůĂĐĞŵĞŶƚ')
+    - equation-editor formulas (MathType / Equation Editor: Symbol, MT Extra, italic serif, each
+      symbol a separate span): fractions, indices and vector arrows can't survive as plain text.
+      (A "many short lines" rule misfires on code slides full of lone braces; fonts don't.)"""
     import pymupdf
-    math_bad = rare = shifted = 0
+    math_bad = rare = shifted = eq_bits = 0
+    spans = []
     # TEXTFLAGS_TEXT: text only; the default "dict" also decodes every image (slow, memory-hungry)
     for block in pg.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
         for line in block.get("lines", []):
+            horizontal = abs(line["dir"][1]) < 0.1
             for sp in line["spans"]:
                 t = sp["text"]
                 if "Math" in sp["font"]:
                     math_bad += sum(t.count(c) for c in '!"#$%&')
+                if 0 < len(t.strip()) <= 3 and EQ_FONT.search(sp["font"].split("+")[-1]):
+                    eq_bits += 1
                 rare += sum(1 for c in t if c == "\ufffd" or not (c.isspace() or _ok_char(ord(c))))
                 for word in re.findall(r"[^\W\d_]{4,}", t):
                     ext = sum(1 for c in word if 0x0100 <= ord(c) < 0x0250)
                     shifted += ext >= 0.6 * len(word)
-    return math_bad > 0 or rare >= 3 or shifted >= 2
+                if t.strip():
+                    spans.append((sp, horizontal))
+
+    # Group into lines. Biggest text first, so a line's band is its main text, not a subscript.
+    lines: list[list] = []                       # [y0, y1, [spans]]
+    for sp, horizontal in sorted(spans, key=lambda x: -x[0]["size"]):
+        y0, y1 = sp["bbox"][1], sp["bbox"][3]
+        cy, best = (y0 + y1) / 2, None
+        if horizontal:
+            for ln in lines:
+                h = ln[1] - ln[0]
+                if ln[0] - 0.15 * h <= cy <= ln[1] + 0.15 * h:
+                    d = abs(cy - (ln[0] + ln[1]) / 2)
+                    if best is None or d < best[0]:
+                        best = (d, ln)
+        if best:
+            best[1][2].append(sp)
+        else:
+            lines.append([y0, y1, [sp]])
+    rows = []                                    # each row: segments split at big gaps
+    for _, _, sps in sorted(lines, key=lambda ln: (ln[0], ln[2][0]["bbox"][0])):
+        sps.sort(key=lambda sp: sp["bbox"][0])
+        segs: list[list] = []                    # [x0, x1, text]
+        for sp in sps:
+            t, (x0, _, x1, _) = sp["text"], sp["bbox"]
+            if segs:
+                gap, size = x0 - segs[-1][1], max(sp["size"], 1)
+                if gap > 3 * size:               # separate column / text box
+                    segs.append([x0, x1, t])
+                    continue
+                if gap > 0.15 * size and not segs[-1][2].endswith(" ") and not t.startswith(" "):
+                    segs[-1][2] += " "
+                segs[-1][2] += t
+                segs[-1][1] = max(segs[-1][1], x1)
+            else:
+                segs.append([x0, x1, t])
+        segs = [sg for sg in segs if not _is_pua_or_space(sg[2])]
+        if segs:
+            rows.append(segs)
+    out = _columns_to_lines(rows)
+    garbled = math_bad > 0 or rare >= 3 or shifted >= 2 or eq_bits >= 20
+    return "\n".join(out), garbled
 
 
 def _pdf_page_kind(pg) -> str | None:
@@ -490,10 +581,11 @@ def _extract(filename: str, data: bytes) -> tuple[str, str] | None:
     if ext == "pdf":
         import pymupdf
         with pymupdf.open(stream=data, filetype="pdf") as doc:
-            texts = [(pg.get_text() or "").strip() for pg in doc]
+            texts, garbled = map(list, zip(*(_pdf_page_text(pg) for pg in doc))) if doc.page_count else ([], [])
             scanned = sum(map(len, texts)) / max(1, len(texts)) < 50
             kinds = [None] * len(texts) if scanned else [_pdf_page_kind(pg) for pg in doc]
-            garbled = [False] * len(texts) if scanned else [_pdf_page_garbled(pg) for pg in doc]
+            if scanned:
+                garbled = [False] * len(texts)
         if scanned:   # per-page marks would just be noise
             text = "\n\n".join(f"--- 第 {i} 頁 ---\n{t}" for i, t in enumerate(texts, 1))
             return text, f"{SCAN_WARNING}(共 {len(texts)} 頁)"
