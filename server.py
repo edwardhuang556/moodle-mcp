@@ -32,6 +32,7 @@ RAW_CACHE_LIMIT = 80 * 1024 * 1024      # ~80MB of downloaded file bytes (for vi
 IMAGE_MAX_EDGE = 1568                   # longest edge of images sent to Claude
 MAX_VIEW_PAGES = 5                      # pages (or slides) per view_page call
 MAX_VIEW_IMAGES = 8                     # embedded pictures per view_page call for PPTX
+IMAGE_EXTS = ("png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp")
 
 # Only read-only web service functions may ever be called.
 ALLOWED_FUNCTIONS = frozenset({
@@ -244,7 +245,7 @@ async def list_courses() -> str:
 @mcp.tool()
 @safe_tool
 async def list_materials(course_id: int) -> str:
-    """依章節列出課程的所有模組與檔案(檔名、fileurl、大小、修改時間)。fileurl 可交給 read_file。"""
+    """依章節列出課程的所有模組與檔案(檔名、fileurl、大小、修改時間)。fileurl 可交給 read_file(轉文字)或 view_page(看圖,圖片檔也行)。"""
     sections = await call("core_course_get_contents", courseid=course_id)
     lines: list[str] = []
     for sec in sections:
@@ -317,7 +318,7 @@ def _ppsx_to_pptx(data: bytes) -> bytes:
 SCAN_WARNING = "⚠️ 這份 PDF 可能是掃描檔,文字幾乎抽不到,請用 view_page 看圖(一次最多 5 頁,例如 pages=\"1-5\")。"
 EMPTY_WARNING = "⚠️ 這份檔案抽不到任何文字(可能全是圖片),請用 view_page 看圖。"
 MARK_IMAGE = "[本頁有圖]"
-MARK_INK = "[本頁有手寫或繪圖內容,上面的文字不包含這些內容]"
+MARK_INK = "[本頁有手寫或繪圖內容:上面的文字抽不到手寫部分,或只有不可靠的 OCR 亂碼,請以 view_page 的圖為準]"
 
 
 def _page_ranges(nums: list[int]) -> str:
@@ -378,7 +379,7 @@ def _visual_header(image_pages: list[int], ink_pages: list[int], unit: str) -> s
     lines = []
     if ink_pages:
         lines.append(f"✍️ 第 {_page_ranges(ink_pages)} {unit}有手寫或繪圖內容(常見於解答、板書),"
-                     "文字抽取看不到,請用 view_page 看。")
+                     "文字抽取看不到或只有亂碼,請用 view_page 看圖為準。")
     if image_pages:
         lines.append(f"🖼️ 第 {_page_ranges(image_pages)} {unit}有圖片或圖表,需要時用 view_page 看"
                      "(pages 可給範圍,一次最多 5 {0})。".format(unit))
@@ -524,7 +525,10 @@ async def read_file(file_url: str, page: int = 1) -> str:
     if cached is None:
         from urllib.parse import unquote
         filename = unquote(filename)
-        if filename.lower().rsplit(".", 1)[-1] not in ("pdf", "pptx", "ppsx", "docx"):
+        ext = filename.lower().rsplit(".", 1)[-1]
+        if ext in IMAGE_EXTS:
+            return f"《{filename}》是圖片檔,請用 view_page(file_url) 直接看圖。"
+        if ext not in ("pdf", "pptx", "ppsx", "docx"):
             return f"不支援轉文字的格式:{filename}\n連結:{clean}"
         data = await _download(clean, download)
         result = await asyncio.to_thread(_extract, filename, data)
@@ -621,7 +625,7 @@ def _render_view(ext: str, data: bytes, pages: str | int) -> tuple[list, int, li
 async def view_page(file_url: str, pages: str | int = "1"):
     """以圖片檢視 Moodle 檔案,看得到圖表、公式、手寫解答、掃描檔。pages 是 PDF 頁碼或投影片編號:
     "3"、"3-5"、"2,4,7",一次最多 5 頁(不是 read_file 的段落編號)。
-    PDF 會整頁渲染成圖;PPTX/PPSX 只回傳投影片內嵌的圖片(文字請用 read_file)。"""
+    PDF 會整頁渲染成圖;PPTX/PPSX 只回傳投影片內嵌的圖片(文字請用 read_file);圖片檔(png/jpg…)直接回傳,pages 不用給。"""
     from urllib.parse import unquote
     import pymupdf
     clean, download = _normalize_url(file_url)
@@ -629,9 +633,15 @@ async def view_page(file_url: str, pages: str | int = "1"):
         raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
     filename = unquote(clean.split("?")[0].rsplit("/", 1)[-1])
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-    if ext not in ("pdf", "pptx", "ppsx"):
-        return f"view_page 只支援 PDF / PPTX / PPSX:{filename}"
+    if ext not in ("pdf", "pptx", "ppsx") + IMAGE_EXTS:
+        return f"view_page 只支援 PDF / PPTX / PPSX 與圖片檔:{filename}"
     data = await _download(clean, download)
+    if ext in IMAGE_EXTS:
+        try:
+            jpg = await asyncio.to_thread(_blob_to_jpeg, data)
+        except Exception:  # noqa: BLE001
+            return f"《{filename}》圖片格式無法轉換。連結:{clean}"
+        return [f"《{filename}》", Image(data=jpg, format="jpeg")]
     out, total, nums, shown, unit = await asyncio.to_thread(_render_view, ext, data, pages)
     head = f"《{filename}》共 {total} {unit},顯示第 {_page_ranges(shown)} {unit}"
     if rest := nums[len(shown):]:
