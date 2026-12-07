@@ -11,6 +11,7 @@ import hmac
 import io
 import logging
 import os
+import re
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -18,7 +19,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from starlette.responses import PlainTextResponse, Response
 
 MOODLE_HOST = "moodle.ncku.edu.tw"
@@ -27,6 +28,10 @@ TZ = ZoneInfo("Asia/Taipei")
 PAGE_CHARS = 15000
 CACHE_LIMIT = 50 * 1024 * 1024          # ~50MB of extracted text
 MAX_DOWNLOAD = 40 * 1024 * 1024         # refuse files larger than 40MB
+RAW_CACHE_LIMIT = 80 * 1024 * 1024      # ~80MB of downloaded file bytes (for view_page)
+IMAGE_MAX_EDGE = 1568                   # longest edge of images sent to Claude
+MAX_VIEW_PAGES = 5                      # pages (or slides) per view_page call
+MAX_VIEW_IMAGES = 8                     # embedded pictures per view_page call for PPTX
 
 # Only read-only web service functions may ever be called.
 ALLOWED_FUNCTIONS = frozenset({
@@ -92,6 +97,13 @@ def _flatten(prefix: str, value, out: list[tuple[str, str]]) -> None:
         out.append((prefix, str(int(value)) if isinstance(value, bool) else str(value)))
 
 
+def _client(read_timeout: float) -> httpx.AsyncClient:
+    """Moodle sometimes hangs on TCP connect: fail the connect fast and retry it twice.
+    (transport retries only cover connection errors, so a request is never sent twice.)"""
+    return httpx.AsyncClient(timeout=httpx.Timeout(read_timeout, connect=8),
+                             transport=httpx.AsyncHTTPTransport(retries=2), follow_redirects=False)
+
+
 async def call(wsfunction: str, *, attendance: bool = False, **params):
     """Call a whitelisted read-only wsfunction with the mobile token (or the attendance token)."""
     allowed, token, env = ((ATTENDANCE_FUNCTIONS, ATTENDANCE_TOKEN, "ATTENDANCE_TOKEN") if attendance
@@ -104,14 +116,15 @@ async def call(wsfunction: str, *, attendance: bool = False, **params):
         ("wstoken", token), ("wsfunction", wsfunction), ("moodlewsrestformat", "json")]
     _flatten("", params, data)
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _client(30) as client:
             # POST body keeps the token out of URLs (and therefore out of logs/errors).
             r = await client.post(REST_URL, content=urlencode(data),
                                   headers={"Content-Type": "application/x-www-form-urlencoded"})
             r.raise_for_status()
             result = r.json()
     except httpx.HTTPError as e:
-        raise MoodleError(f"連線 Moodle 失敗:{type(e).__name__}: {redact(e)}") from None
+        hint = "(Moodle 暫時連不上,稍後再試)" if isinstance(e, httpx.ConnectError | httpx.ConnectTimeout) else ""
+        raise MoodleError(f"連線 Moodle 失敗{hint}:{type(e).__name__}: {redact(e)}") from None
     except ValueError:
         raise MoodleError("Moodle 回傳的不是 JSON(可能被防火牆或登入頁攔截)") from None
     if isinstance(result, dict) and "exception" in result:
@@ -252,8 +265,10 @@ async def list_materials(course_id: int) -> str:
 
 
 # ---------- file reading ----------
-_cache: OrderedDict[str, tuple[str, str]] = OrderedDict()   # key -> (filename, text)
+_cache: OrderedDict[str, tuple[str, str, str]] = OrderedDict()   # key -> (filename, text, header)
 _cache_bytes = 0
+_raw_cache: OrderedDict[str, bytes] = OrderedDict()         # key -> downloaded file bytes
+_raw_bytes = 0
 
 
 def _cache_get(key: str):
@@ -263,7 +278,7 @@ def _cache_get(key: str):
     return None
 
 
-def _cache_put(key: str, value: tuple[str, str]) -> None:
+def _cache_put(key: str, value: tuple[str, str, str]) -> None:
     global _cache_bytes
     size = len(value[1].encode())
     if size > CACHE_LIMIT:
@@ -273,6 +288,17 @@ def _cache_put(key: str, value: tuple[str, str]) -> None:
     while _cache_bytes > CACHE_LIMIT:
         _, old = _cache.popitem(last=False)
         _cache_bytes -= len(old[1].encode())
+
+
+def _raw_put(key: str, data: bytes) -> None:
+    global _raw_bytes
+    if len(data) > RAW_CACHE_LIMIT or key in _raw_cache:
+        return
+    _raw_cache[key] = data
+    _raw_bytes += len(data)
+    while _raw_bytes > RAW_CACHE_LIMIT:
+        _, old = _raw_cache.popitem(last=False)
+        _raw_bytes -= len(old)
 
 
 def _ppsx_to_pptx(data: bytes) -> bytes:
@@ -288,31 +314,147 @@ def _ppsx_to_pptx(data: bytes) -> bytes:
     return out.getvalue()
 
 
-SCAN_WARNING = "⚠️ 這份 PDF 可能是掃描檔,文字無法抽取,請直接下載檔案上傳給 Claude 看。"
-EMPTY_WARNING = "⚠️ 這份檔案抽不到任何文字(可能全是圖片),請直接下載檔案上傳給 Claude 看。"
+SCAN_WARNING = "⚠️ 這份 PDF 可能是掃描檔,文字幾乎抽不到,請用 view_page 看圖(一次最多 5 頁,例如 pages=\"1-5\")。"
+EMPTY_WARNING = "⚠️ 這份檔案抽不到任何文字(可能全是圖片),請用 view_page 看圖。"
+MARK_IMAGE = "[本頁有圖]"
+MARK_INK = "[本頁有手寫或繪圖內容,上面的文字不包含這些內容]"
 
 
-def _extract(filename: str, data: bytes) -> str | None:
+def _page_ranges(nums: list[int]) -> str:
+    """[1,2,3,5,7,8] -> '1-3,5,7-8'"""
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(str(nums[i]) if i == j else f"{nums[i]}-{nums[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def _parse_pages(spec: str | int, total: int) -> list[int]:
+    """'3' / '3-5' / '2,4,7-9' -> sorted page numbers within 1..total."""
+    nums: set[int] = set()
+    for part in str(spec).replace(" ", "").replace("、", ",").replace("~", "-").split(","):
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        try:
+            lo, hi = int(a), int(b or a)
+        except ValueError:
+            raise MoodleError(f"看不懂頁碼「{spec}」,請用 \"3\"、\"3-5\" 或 \"2,4,7\" 這種格式") from None
+        if lo > hi:
+            lo, hi = hi, lo
+        nums.update(range(max(1, lo), min(total, hi) + 1))
+    if not nums:
+        raise MoodleError(f"頁碼「{spec}」超出範圍,這份檔案共 {total} 頁")
+    return sorted(nums)
+
+
+def _pdf_page_kind(pg) -> str | None:
+    """'ink' for handwriting/heavy vector drawing, 'image' for real figures, None otherwise.
+    Small images (logos, bullets) and plain layout rectangles don't count."""
+    area = pg.rect.width * pg.rect.height or 1
+    curves = lines = 0
+    for d in pg.get_drawings():
+        for it in d["items"]:
+            if it[0] == "c":
+                curves += 1
+            elif it[0] in ("l", "qu"):
+                lines += 1
+    if curves >= 200:
+        return "ink"
+    if curves + lines >= 8:
+        return "image"
+    # get_image_info only reads placement; get_image_rects would decode every image (~270MB on a 14MB PDF).
+    for info in pg.get_image_info():
+        x0, y0, x1, y1 = info["bbox"]
+        if (x1 - x0) * (y1 - y0) / area >= 0.02:
+            return "image"
+    return None
+
+
+def _visual_header(image_pages: list[int], ink_pages: list[int], unit: str) -> str:
+    lines = []
+    if ink_pages:
+        lines.append(f"✍️ 第 {_page_ranges(ink_pages)} {unit}有手寫或繪圖內容(常見於解答、板書),"
+                     "文字抽取看不到,請用 view_page 看。")
+    if image_pages:
+        lines.append(f"🖼️ 第 {_page_ranges(image_pages)} {unit}有圖片或圖表,需要時用 view_page 看"
+                     "(pages 可給範圍,一次最多 5 {0})。".format(unit))
+    return "\n".join(lines)
+
+
+def _slide_pictures(shapes) -> list:
+    """Picture shapes on a slide, including those nested in groups."""
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    pics = []
+    for sh in shapes:
+        if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+            pics.extend(_slide_pictures(sh.shapes))
+        else:
+            try:
+                if sh.image.blob:                  # pictures and filled picture placeholders
+                    pics.append(sh)
+            except Exception:  # noqa: BLE001  (not a picture, empty placeholder, linked picture, ...)
+                continue
+    return pics
+
+
+def _to_jpeg(pix) -> bytes:
+    """Encode a rendered (RGB/gray, no alpha) PyMuPDF Pixmap as JPEG."""
+    return pix.tobytes("jpeg", jpg_quality=80)
+
+
+def _blob_to_jpeg(blob: bytes) -> bytes:
+    """Any image PyMuPDF can read -> JPEG on a white background (transparent PNGs would turn black
+    if the alpha were just dropped), longest edge <= IMAGE_MAX_EDGE."""
+    import pymupdf
+    w, h = (lambda p: (p.width, p.height))(pymupdf.Pixmap(blob))
+    with pymupdf.open() as doc:
+        pg = doc.new_page(width=w, height=h)
+        pg.insert_image(pg.rect, stream=blob)
+        zoom = min(1.0, IMAGE_MAX_EDGE / max(w, h))
+        return _to_jpeg(pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False))
+
+
+def _extract(filename: str, data: bytes) -> tuple[str, str] | None:
+    """Returns (text, header); header lists warnings and pages that need view_page."""
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext == "pdf":
-        from pypdf import PdfReader
-        pages = [p.extract_text() or "" for p in PdfReader(io.BytesIO(data)).pages]
-        text = "\n\n".join(f"--- 第 {i} 頁 ---\n{t}" for i, t in enumerate(pages, 1))
-        avg = sum(len(t.strip()) for t in pages) / max(1, len(pages))
-        return f"{SCAN_WARNING}\n\n{text}" if avg < 50 else text
+        import pymupdf
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            texts = [(pg.get_text() or "").strip() for pg in doc]
+            scanned = sum(map(len, texts)) / max(1, len(texts)) < 50
+            kinds = [None] * len(texts) if scanned else [_pdf_page_kind(pg) for pg in doc]
+        if scanned:   # per-page marks would just be noise
+            text = "\n\n".join(f"--- 第 {i} 頁 ---\n{t}" for i, t in enumerate(texts, 1))
+            return text, f"{SCAN_WARNING}(共 {len(texts)} 頁)"
+        out = []
+        for i, (t, kind) in enumerate(zip(texts, kinds), 1):
+            mark = {"ink": f"\n{MARK_INK}", "image": f"\n{MARK_IMAGE}"}.get(kind, "")
+            out.append(f"--- 第 {i} 頁 ---\n{t}{mark}")
+        header = _visual_header([i for i, k in enumerate(kinds, 1) if k == "image"],
+                                [i for i, k in enumerate(kinds, 1) if k == "ink"], "頁")
+        return "\n\n".join(out), header
     if ext in ("pptx", "ppsx"):
         from pptx import Presentation
         if ext == "ppsx":
             data = _ppsx_to_pptx(data)
-        out, total = [], 0
+        out, total, pic_slides = [], 0, []
         for i, slide in enumerate(Presentation(io.BytesIO(data)).slides, 1):
             texts = [sh.text_frame.text for sh in slide.shapes if sh.has_text_frame and sh.text_frame.text.strip()]
             if slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip():
                 texts.append("[備註] " + slide.notes_slide.notes_text_frame.text)
             total += sum(len(t.strip()) for t in texts)
+            if n_pic := len(_slide_pictures(slide.shapes)):
+                texts.append(f"[本張有 {n_pic} 張圖片]")
+                pic_slides.append(i)
             out.append(f"--- 投影片 {i} ---\n" + "\n".join(texts))
-        text = "\n\n".join(out)
-        return f"{EMPTY_WARNING}\n\n{text}" if total == 0 else text
+        header = _visual_header(pic_slides, [], "張投影片")
+        if total == 0:
+            header = f"{EMPTY_WARNING}\n{header}".strip()
+        return "\n\n".join(out), header
     if ext == "docx":
         from docx import Document
         doc = Document(io.BytesIO(data))
@@ -321,7 +463,11 @@ def _extract(filename: str, data: bytes) -> str | None:
             for row in t.rows:
                 parts.append(" | ".join(c.text for c in row.cells))
         text = "\n".join(parts)
-        return text if text.replace("|", "").strip() else EMPTY_WARNING
+        n_img = sum(1 for r in doc.part.rels.values() if "image" in r.reltype)
+        header = f"🖼️ 這份文件含 {n_img} 張圖片,目前無法顯示(DOCX 不支援 view_page)。" if n_img else ""
+        if not text.replace("|", "").strip():
+            header = f"{EMPTY_WARNING}\n{header}".strip()
+        return text, header
     return None
 
 
@@ -341,10 +487,35 @@ def _normalize_url(file_url: str) -> tuple[str, str]:
     return clean, download
 
 
+async def _download(clean: str, download: str) -> bytes:
+    if (hit := _raw_cache.get(clean)) is not None:
+        _raw_cache.move_to_end(clean)
+        return hit
+    try:
+        async with _client(60) as client:
+            async with client.stream("GET", download) as r:
+                if r.status_code != 200:
+                    raise MoodleError(f"下載失敗,HTTP {r.status_code}")
+                ctype = r.headers.get("content-type", "")
+                buf = bytearray()
+                async for chunk in r.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > MAX_DOWNLOAD:
+                        raise MoodleError(f"檔案超過 {MAX_DOWNLOAD // 2**20}MB,不處理。連結:{clean}")
+    except httpx.HTTPError as e:
+        raise MoodleError(f"下載失敗:{type(e).__name__}: {redact(e)}") from None
+    if "json" in ctype:
+        raise MoodleError(f"Moodle 拒絕下載:{redact(bytes(buf[:300]).decode(errors='replace'))}")
+    data = bytes(buf)
+    _raw_put(clean, data)
+    return data
+
+
 @mcp.tool()
 @safe_tool
 async def read_file(file_url: str, page: int = 1) -> str:
-    """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX),每頁約 15000 字元。file_url 用 list_materials 給的網址。"""
+    """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX),每段約 15000 字元,page 是第幾段。file_url 用 list_materials 給的網址。
+    開頭會列出哪些頁有圖片/手寫內容;那些內容文字裡看不到,需要時用 view_page 看圖。"""
     clean, download = _normalize_url(file_url)
     if not MOODLE_TOKEN:
         raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
@@ -355,35 +526,117 @@ async def read_file(file_url: str, page: int = 1) -> str:
         filename = unquote(filename)
         if filename.lower().rsplit(".", 1)[-1] not in ("pdf", "pptx", "ppsx", "docx"):
             return f"不支援轉文字的格式:{filename}\n連結:{clean}"
-        try:
-            async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
-                async with client.stream("GET", download) as r:
-                    if r.status_code != 200:
-                        raise MoodleError(f"下載失敗,HTTP {r.status_code}")
-                    ctype = r.headers.get("content-type", "")
-                    buf = bytearray()
-                    async for chunk in r.aiter_bytes():
-                        buf.extend(chunk)
-                        if len(buf) > MAX_DOWNLOAD:
-                            raise MoodleError(f"檔案超過 {MAX_DOWNLOAD // 2**20}MB,不處理。連結:{clean}")
-        except httpx.HTTPError as e:
-            raise MoodleError(f"下載失敗:{type(e).__name__}: {redact(e)}") from None
-        if "json" in ctype:
-            raise MoodleError(f"Moodle 拒絕下載:{redact(bytes(buf[:300]).decode(errors='replace'))}")
-        text = _extract(filename, bytes(buf))
-        if text is None:
+        data = await _download(clean, download)
+        result = await asyncio.to_thread(_extract, filename, data)
+        if result is None:
             return f"不支援轉文字的格式:{filename}\n連結:{clean}"
-        cached = (filename, text)
+        cached = (filename, *result)
         _cache_put(clean, cached)
-    filename, text = cached
-    total = max(1, -(-len(text) // PAGE_CHARS))
+    filename, text, header = cached
+    chunks = _chunks(text)
+    total = len(chunks)
     if page < 1 or page > total:
-        return f"頁碼超出範圍:{filename} 共 {total} 頁"
-    chunk = text[(page - 1) * PAGE_CHARS: page * PAGE_CHARS]
-    warn = next((w for w in (SCAN_WARNING, EMPTY_WARNING) if text.startswith(w)), None)
-    if warn and page > 1:
-        chunk = f"{warn}\n\n{chunk}"
-    return f"《{filename}》第 {page}/{total} 頁\n\n{chunk}"
+        return f"段落超出範圍:{filename} 共 {total} 段"
+    chunk = chunks[page - 1]
+    title = f"《{filename}》第 {page}/{total} 段"
+    if total > 1:
+        nums = re.findall(r"^--- (?:第|投影片) (\d+)", chunk, re.M)
+        if nums:
+            title += f"(第 {nums[0]}–{nums[-1]} {'張' if '投影片' in chunk[:20] else '頁'})"
+        if page < total:
+            title += f",下一段用 read_file(page={page + 1})"
+    return "\n\n".join(x for x in (title, header, chunk) if x)
+
+
+def _chunks(text: str) -> list[str]:
+    """Split into ~PAGE_CHARS pieces at page/slide boundaries; hard-split only an oversized page."""
+    parts = re.split(r"\n\n(?=--- (?:第|投影片) \d+)", text)
+    out, cur = [], ""
+    for part in parts:
+        while len(part) > PAGE_CHARS:            # a single huge page (or a DOCX with no pages)
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(part[:PAGE_CHARS])
+            part = part[PAGE_CHARS:]
+        if cur and len(cur) + 2 + len(part) > PAGE_CHARS:
+            out.append(cur)
+            cur = part
+        else:
+            cur = f"{cur}\n\n{part}" if cur else part
+    if cur or not out:
+        out.append(cur)
+    return out
+
+
+def _render_view(ext: str, data: bytes, pages: str | int) -> tuple[list, int, list[int], list[int], str]:
+    """CPU-heavy part of view_page (runs in a worker thread)."""
+    import pymupdf
+    out: list = []
+    if ext == "pdf":
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            total = doc.page_count
+            nums = _parse_pages(pages, total)
+            shown = nums[:MAX_VIEW_PAGES]
+            for n in shown:
+                pg = doc[n - 1]
+                zoom = min(2.0, IMAGE_MAX_EDGE / max(pg.rect.width, pg.rect.height))
+                jpg = _to_jpeg(pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False))
+                out += [f"--- 第 {n} 頁 ---", Image(data=jpg, format="jpeg")]
+        unit = "頁"
+    else:
+        from pptx import Presentation
+        if ext == "ppsx":
+            data = _ppsx_to_pptx(data)
+        slides = Presentation(io.BytesIO(data)).slides
+        total = len(slides)
+        nums = _parse_pages(pages, total)
+        shown, budget, skipped = [], MAX_VIEW_IMAGES, 0
+        for n in nums[:MAX_VIEW_PAGES]:
+            pics = _slide_pictures(slides[n - 1].shapes)
+            if pics and budget <= 0:
+                break                              # leave this slide for the next call
+            shown.append(n)
+            if not pics:
+                out.append(f"--- 投影片 {n}:沒有內嵌圖片 ---")
+                continue
+            out.append(f"--- 投影片 {n}({len(pics)} 張圖片)---")
+            for k, sh in enumerate(pics):
+                if budget <= 0:
+                    out.append(f"(這張還有 {len(pics) - k} 張圖片超過單次上限 {MAX_VIEW_IMAGES} 張,未顯示)")
+                    break
+                try:
+                    out.append(Image(data=_blob_to_jpeg(sh.image.blob), format="jpeg"))
+                    budget -= 1
+                except Exception:  # noqa: BLE001  (EMF/WMF and other formats PyMuPDF can't decode)
+                    skipped += 1
+        if skipped:
+            out.append(f"有 {skipped} 張圖片格式無法轉換(多半是 EMF/WMF 向量圖)。")
+        unit = "張"
+    return out, total, nums, shown, unit
+
+
+@mcp.tool()
+@safe_tool
+async def view_page(file_url: str, pages: str | int = "1"):
+    """以圖片檢視 Moodle 檔案,看得到圖表、公式、手寫解答、掃描檔。pages 是 PDF 頁碼或投影片編號:
+    "3"、"3-5"、"2,4,7",一次最多 5 頁(不是 read_file 的段落編號)。
+    PDF 會整頁渲染成圖;PPTX/PPSX 只回傳投影片內嵌的圖片(文字請用 read_file)。"""
+    from urllib.parse import unquote
+    import pymupdf
+    clean, download = _normalize_url(file_url)
+    if not MOODLE_TOKEN:
+        raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
+    filename = unquote(clean.split("?")[0].rsplit("/", 1)[-1])
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if ext not in ("pdf", "pptx", "ppsx"):
+        return f"view_page 只支援 PDF / PPTX / PPSX:{filename}"
+    data = await _download(clean, download)
+    out, total, nums, shown, unit = await asyncio.to_thread(_render_view, ext, data, pages)
+    head = f"《{filename}》共 {total} {unit},顯示第 {_page_ranges(shown)} {unit}"
+    if rest := nums[len(shown):]:
+        head += f"。單次上限已到,其餘({_page_ranges(rest)})請再呼叫一次"
+    return [head] + out
 
 
 def _submission_label(status: dict | Exception | None) -> str:
@@ -432,9 +685,14 @@ def _file_lines(files: list | None) -> list[str]:
 @mcp.tool()
 @safe_tool
 async def get_assignment(assign_id: int) -> str:
-    """讀取作業頁面的題目:說明文字(保留連結)、題目附件、說明內嵌檔案;Moodle 4.x 另含繳交時說明。附件 fileurl 可直接交給 read_file。"""
+    """讀取一份作業:題目說明(保留連結)、題目附件、我的繳交狀態(是否已交、遲交、分數、老師回饋)。
+    assign_id 見 list_assignments 的 [數字];附件 fileurl 可直接交給 read_file / view_page。"""
     courses = await my_courses()
-    data = await call("mod_assign_get_assignments", courseids=list(courses))
+    data, status = await asyncio.gather(
+        call("mod_assign_get_assignments", courseids=list(courses)),
+        call("mod_assign_get_submission_status", assignid=assign_id), return_exceptions=True)
+    if isinstance(data, BaseException):
+        raise data
     found = [(c, a) for c in data.get("courses", []) for a in c.get("assignments") or [] if a["id"] == assign_id]
     if not found:
         return (f"⚠️ 找不到作業 {assign_id}:它不在你修的課程裡,或 ID 有誤。"
@@ -457,17 +715,14 @@ async def get_assignment(assign_id: int) -> str:
             out += ["", f"## {title}(可用 read_file 讀取)"] + lines
     if not intro and not any(a.get(k) for k in ("introattachments", "introfiles", "activity", "activityattachments")):
         out += ["", "⚠️ 這份作業沒有任何說明文字或附件可讀,請到作業頁面確認。"]
+    out += ["", "## 我的繳交狀態"]
+    out += ([f"⚠️ 查不到:{redact(status)}"] if isinstance(status, BaseException)
+            else _status_lines(status, a))
     return "\n".join(out)
 
 
-@mcp.tool()
-@safe_tool
-async def submission_status(assign_id: int) -> str:
-    """查單一作業的繳交狀態:是否已交、繳交時間、是否遲交、評分狀態、分數與老師回饋。assign_id 見 list_assignments 的 [數字]。"""
-    s, assigns = await asyncio.gather(call("mod_assign_get_submission_status", assignid=assign_id),
-                                      call("mod_assign_get_assignments"))
-    a = next((x for c in assigns.get("courses", []) for x in c.get("assignments") or []
-              if x["id"] == assign_id), {})
+def _status_lines(s: dict, a: dict) -> list[str]:
+    """My own submission / grading status for one assignment."""
     la = s.get("lastattempt") or {}
     sub = la.get("submission") or la.get("teamsubmission") or {}
     submitted = sub.get("status") == "submitted"
@@ -487,9 +742,8 @@ async def submission_status(assign_id: int) -> str:
         for ef in p.get("editorfields") or []:
             if html_to_text(ef.get("text")):
                 comments.append(html_to_text(ef.get("text")))
-    lines = [
-        f"作業:{a.get('name', assign_id)}",
-        f"截止:{fmt_time(due)}",
+    lines = [f"延長後的截止:{fmt_time(due)}"] if la.get("extensionduedate") else []
+    lines += [
         f"是否已交:{'已交' if submitted else ('免線上繳交' if la.get('submissionsenabled') is False else '未交')}",
         f"繳交時間:{fmt_time(t_sub)}",
         f"是否遲交:{late}",
@@ -498,20 +752,7 @@ async def submission_status(assign_id: int) -> str:
         f"評分時間:{fmt_time(fb.get('gradeddate'))}",
         f"老師回饋:{chr(10).join(comments) or '(無)'}",
     ]
-    return "\n".join(lines)
-
-
-@mcp.tool()
-@safe_tool
-async def grades_overview() -> str:
-    """列出每門課的目前總成績。"""
-    data, names = await asyncio.gather(call("gradereport_overview_get_course_grades"), my_courses())
-    lines = ["各課程目前總成績:"]
-    for g in data.get("grades", []):
-        cid = int(g["courseid"])
-        grade = g.get("grade")
-        lines.append(f"- [{cid}] {names.get(cid, '(未知課程)')}:{grade if grade not in (None, '', '-') else '未評分'}")
-    return "\n".join(lines) if len(lines) > 1 else "沒有成績資料。"
+    return [f"- {x}" for x in lines]
 
 
 def _num(v) -> str:
@@ -520,8 +761,16 @@ def _num(v) -> str:
 
 @mcp.tool()
 @safe_tool
-async def course_grades(course_id: int) -> str:
-    """列出某門課每個成績項目的分數/滿分、百分比、權重與老師回饋。"""
+async def grades(course_id: int | None = None) -> str:
+    """成績。不給 course_id:每門課目前總成績;給 course_id:該課每個成績項目的分數/滿分、百分比、權重與老師回饋。"""
+    if course_id is None:
+        data, names = await asyncio.gather(call("gradereport_overview_get_course_grades"), my_courses())
+        lines = ["各課程目前總成績:"]
+        for g in data.get("grades", []):
+            cid = int(g["courseid"])
+            grade = g.get("grade")
+            lines.append(f"- [{cid}] {names.get(cid, '(未知課程)')}:{grade if grade not in (None, '', '-') else '未評分'}")
+        return "\n".join(lines) if len(lines) > 1 else "沒有成績資料。"
     data = await call("gradereport_user_get_grade_items", courseid=course_id, userid=await my_userid())
     ugs = data.get("usergrades") or []
     if not ugs:
@@ -618,19 +867,6 @@ async def _attendance_pages() -> dict[int, tuple[str, str, str]]:
     return pages
 
 
-@mcp.tool()
-@safe_tool
-async def attendance_links() -> str:
-    """列出每門課「點名」活動頁面的直接連結(用瀏覽器打開即可簽到或看整學期出缺席紀錄)。"""
-    pages = await _attendance_pages()
-    if not pages:
-        return "你的課程裡沒有找到點名活動。"
-    lines = ["各課程點名頁面(可加到手機主畫面當捷徑):"]
-    for course, name, url in sorted(pages.values()):
-        lines.append(f"- {course}|{name}\n    {url}")
-    return "\n".join(lines)
-
-
 async def _my_attendance_status(session_id: int, uid: int) -> str:
     """Only my own status is extracted; the session payload may contain the whole class."""
     try:
@@ -649,14 +885,21 @@ async def _my_attendance_status(session_id: int, uid: int) -> str:
 
 @mcp.tool()
 @safe_tool
-async def attendance_today() -> str:
-    """列出今天有點名的課程與場次:時間、老師是否已點名、能否自行簽到,以及我的出缺席狀態(查得到時)。"""
+async def attendance() -> str:
+    """點名:今天有點名的場次(時間、老師是否已點名、能否自行簽到、我的出缺席狀態),
+    以及每門課點名頁面的連結(用瀏覽器打開即可簽到或看整學期紀錄)。"""
     uid = await my_userid()
-    data = await call("mod_attendance_get_courses_with_today_sessions", attendance=True, userid=uid)
+    data, pages = await asyncio.gather(
+        call("mod_attendance_get_courses_with_today_sessions", attendance=True, userid=uid),
+        _attendance_pages(), return_exceptions=True)
+    if isinstance(pages, BaseException):
+        pages = {}
+    today_err = None
+    if isinstance(data, BaseException):
+        today_err, data = redact(data), []
     if isinstance(data, dict):
         data = data.get("courses") or []
     lines = []
-    pages = await _attendance_pages() if data else {}
     for c in data or []:
         for inst in c.get("attendance_instances") or []:
             link = pages.get(int(inst.get("id") or 0), ("", "", ""))[2]
@@ -672,7 +915,14 @@ async def attendance_today() -> str:
                     f"    我的狀態:{await _my_attendance_status(int(s['id']), uid)}"
                     + (f"\n    說明:{desc[:200]}" if desc else "")
                     + (f"\n    點名頁面:{link}" if link else ""))
-    return "今天有點名的場次:\n" + "\n".join(lines) if lines else "今天沒有任何點名場次。"
+    if today_err:
+        out = [f"⚠️ 查不到今天的點名場次:{today_err}"]
+    else:
+        out = ["## 今天有點名的場次", *lines] if lines else ["今天沒有任何點名場次。"]
+    if pages:
+        out += ["", "## 各課程點名頁面(可加到手機主畫面當捷徑)"]
+        out += [f"- {course}|{name}\n    {url}" for course, name, url in sorted(pages.values())]
+    return "\n".join(out)
 
 
 @mcp.custom_route("/health", methods=["GET", "HEAD"])
