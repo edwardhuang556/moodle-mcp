@@ -29,7 +29,7 @@ PAGE_CHARS = 15000
 CACHE_LIMIT = 50 * 1024 * 1024          # ~50MB of extracted text
 MAX_DOWNLOAD = 40 * 1024 * 1024         # refuse files larger than 40MB
 RAW_CACHE_LIMIT = 80 * 1024 * 1024      # ~80MB of downloaded file bytes (for view_page)
-IMAGE_MAX_EDGE = 1568                   # longest edge of images sent to Claude
+IMAGE_MAX_EDGE = 1280                   # longest edge of images sent to Claude (~1.5k tokens each)
 MAX_VIEW_PAGES = 5                      # pages (or slides) per view_page call
 MAX_VIEW_IMAGES = 8                     # embedded pictures per view_page call for PPTX
 IMAGE_EXTS = ("png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp")
@@ -105,6 +105,21 @@ def _client(read_timeout: float) -> httpx.AsyncClient:
                              transport=httpx.AsyncHTTPTransport(retries=2), follow_redirects=False)
 
 
+NAME_KEYS = frozenset({"name", "fullname", "shortname", "filename", "itemname", "subject", "displayname"})
+
+
+def _unescape_names(obj):
+    """Moodle returns names HTML-escaped ("Chap 3 &amp; Calculus"); decode name-like fields only
+    (HTML bodies such as intro/message are decoded later by html_to_text)."""
+    import html as htmllib
+    if isinstance(obj, list):
+        return [_unescape_names(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: (htmllib.unescape(v) if k in NAME_KEYS and isinstance(v, str) else _unescape_names(v))
+                for k, v in obj.items()}
+    return obj
+
+
 async def call(wsfunction: str, *, attendance: bool = False, **params):
     """Call a whitelisted read-only wsfunction with the mobile token (or the attendance token)."""
     allowed, token, env = ((ATTENDANCE_FUNCTIONS, ATTENDANCE_TOKEN, "ATTENDANCE_TOKEN") if attendance
@@ -128,23 +143,44 @@ async def call(wsfunction: str, *, attendance: bool = False, **params):
         raise MoodleError(f"連線 Moodle 失敗{hint}:{type(e).__name__}: {redact(e)}") from None
     except ValueError:
         raise MoodleError("Moodle 回傳的不是 JSON(可能被防火牆或登入頁攔截)") from None
-    if isinstance(result, dict) and "exception" in result:
-        code = result.get("errorcode", "")
-        msg = redact(result.get("message", ""))
-        if code == "accessexception":
-            raise MoodleError(
-                f"學校的 Moodle 沒有開放 {wsfunction} 給這個 token(accessexception)。"
-                f"這是校方 web service 權限設定,無法從這裡解決。原始訊息:{msg}")
-        if code == "invalidtoken":
-            raise MoodleError(f"Moodle token 無效或已被重設,請更新 {env}")
-        raise MoodleError(f"Moodle 錯誤 {code}:{msg}")
-    return result
+    if not (isinstance(result, dict) and "exception" in result):
+        return _unescape_names(result)
+    code = result.get("errorcode", "")
+    msg = redact(result.get("message", ""))
+    if code == "accessexception":
+        raise MoodleError(
+            f"學校的 Moodle 沒有開放 {wsfunction} 給這個 token(accessexception)。"
+            f"這是校方 web service 權限設定,無法從這裡解決。原始訊息:{msg}")
+    if code == "invalidtoken":
+        raise MoodleError(f"Moodle token 無效或已被重設,請更新 {env}")
+    raise MoodleError(f"Moodle 錯誤 {code}:{msg}")
 
 
 def fmt_time(ts) -> str:
     if not ts:
         return "-"
     return datetime.fromtimestamp(int(ts), TZ).strftime("%Y-%m-%d %H:%M (%a)")
+
+
+def fmt_date(ts) -> str:
+    return datetime.fromtimestamp(int(ts), TZ).strftime("%Y-%m-%d") if ts else "-"
+
+
+def short_url(url: str | None) -> str:
+    """Readable file URL: no /webservice, no ?forcedownload=1, no %-escapes (read_file/view_page
+    accept it back as is). Percent-encoded CJK costs ~9 characters per character."""
+    from urllib.parse import unquote
+    if not url:
+        return ""
+    u = urlsplit(url)
+    path = u.path.replace("/webservice/pluginfile.php/", "/pluginfile.php/", 1)
+    query = urlencode([(k, v) for k, v in parse_qsl(u.query) if k not in ("forcedownload", "token")])
+    return unquote(urlunsplit((u.scheme, u.netloc, path, query, "")))
+
+
+def file_line(f: dict, indent: str = "") -> str:
+    return (f"{indent}• {f.get('filename')}({fmt_size(f.get('filesize'))},{fmt_date(f.get('timemodified'))})\n"
+            f"{indent}  {short_url(f.get('fileurl'))}")
 
 
 def fmt_size(n) -> str:
@@ -245,7 +281,7 @@ async def list_courses() -> str:
 @mcp.tool()
 @safe_tool
 async def list_materials(course_id: int) -> str:
-    """依章節列出課程的所有模組與檔案(檔名、fileurl、大小、修改時間)。fileurl 可交給 read_file(轉文字)或 view_page(看圖,圖片檔也行)。"""
+    """依章節列出課程的所有模組與檔案(檔名、大小、修改日期、網址)。網址可直接交給 read_file(轉文字)或 view_page(看圖,圖片檔也行)。"""
     sections = await call("core_course_get_contents", courseid=course_id)
     lines: list[str] = []
     for sec in sections:
@@ -257,11 +293,9 @@ async def list_materials(course_id: int) -> str:
             lines.append(f"- [{m.get('modname')}] {m.get('name')}")
             for f in m.get("contents") or []:
                 if f.get("type") == "file":
-                    lines.append(
-                        f"    • {f.get('filename')} | {fmt_size(f.get('filesize'))} | "
-                        f"{fmt_time(f.get('timemodified'))}\n      {f.get('fileurl')}")
+                    lines.append(file_line(f, "  "))
                 elif f.get("type") == "url":
-                    lines.append(f"    • 連結:{f.get('fileurl')}")
+                    lines.append(f"  • 連結:{f.get('fileurl')}")
     return "\n".join(lines).strip() or "這門課沒有任何模組。"
 
 
@@ -318,6 +352,7 @@ def _ppsx_to_pptx(data: bytes) -> bytes:
 SCAN_WARNING = "⚠️ 這份 PDF 可能是掃描檔,文字幾乎抽不到,請用 view_page 看圖(一次最多 5 頁,例如 pages=\"1-5\")。"
 EMPTY_WARNING = "⚠️ 這份檔案抽不到任何文字(可能全是圖片),請用 view_page 看圖。"
 MARK_IMAGE = "[本頁有圖]"
+MARK_GARBLED = "[⚠️ 本頁文字可能有誤(公式或字型轉換失敗),建議用 view_page 確認]"
 MARK_INK = "[本頁有手寫或繪圖內容:上面的文字抽不到手寫部分,或只有不可靠的 OCR 亂碼,請以 view_page 的圖為準]"
 
 
@@ -350,6 +385,36 @@ def _parse_pages(spec: str | int, total: int) -> list[int]:
     if not nums:
         raise MoodleError(f"頁碼「{spec}」超出範圍,這份檔案共 {total} 頁")
     return sorted(nums)
+
+
+def _ok_char(cp: int) -> bool:
+    """Scripts expected in course material. Others (Telugu, Tai Le, CJK Ext-A, CJK compatibility
+    squares, Hangul...) in a Taiwanese handout almost always mean a broken font→Unicode mapping."""
+    return (cp < 0x0250 or 0x02B0 <= cp < 0x0400 or 0x2000 <= cp < 0x2C00 or 0x2E80 <= cp < 0x2FE0
+            or 0x3000 <= cp < 0x3130 or 0x4E00 <= cp < 0xA000 or 0xE000 <= cp < 0xFB00
+            or 0xFE00 <= cp < 0xFE50 or 0xFF00 <= cp < 0xFFF0 or 0x1D400 <= cp < 0x1D800
+            or 0x1F000 <= cp < 0x1FB00)
+
+
+def _pdf_page_garbled(pg) -> bool:
+    """Text that extracted wrongly because a font lacks a proper ToUnicode map:
+    - math fonts whose glyphs come out as ! " # $ (e.g. ½MR² -> '" # 𝑀𝑅#')
+    - characters from scripts that don't belong (Chinese -> 'ᥦ౪㌶㐨㎈⛣')
+    - words made almost entirely of Latin Extended letters ('Displacement' -> 'ŝƐƉůĂĐĞŵĞŶƚ')"""
+    import pymupdf
+    math_bad = rare = shifted = 0
+    # TEXTFLAGS_TEXT: text only; the default "dict" also decodes every image (slow, memory-hungry)
+    for block in pg.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+        for line in block.get("lines", []):
+            for sp in line["spans"]:
+                t = sp["text"]
+                if "Math" in sp["font"]:
+                    math_bad += sum(t.count(c) for c in '!"#$%&')
+                rare += sum(1 for c in t if c == "\ufffd" or not (c.isspace() or _ok_char(ord(c))))
+                for word in re.findall(r"[^\W\d_]{4,}", t):
+                    ext = sum(1 for c in word if 0x0100 <= ord(c) < 0x0250)
+                    shifted += ext >= 0.6 * len(word)
+    return math_bad > 0 or rare >= 3 or shifted >= 2
 
 
 def _pdf_page_kind(pg) -> str | None:
@@ -428,15 +493,21 @@ def _extract(filename: str, data: bytes) -> tuple[str, str] | None:
             texts = [(pg.get_text() or "").strip() for pg in doc]
             scanned = sum(map(len, texts)) / max(1, len(texts)) < 50
             kinds = [None] * len(texts) if scanned else [_pdf_page_kind(pg) for pg in doc]
+            garbled = [False] * len(texts) if scanned else [_pdf_page_garbled(pg) for pg in doc]
         if scanned:   # per-page marks would just be noise
             text = "\n\n".join(f"--- 第 {i} 頁 ---\n{t}" for i, t in enumerate(texts, 1))
             return text, f"{SCAN_WARNING}(共 {len(texts)} 頁)"
         out = []
-        for i, (t, kind) in enumerate(zip(texts, kinds), 1):
+        for i, (t, kind, bad) in enumerate(zip(texts, kinds, garbled), 1):
             mark = {"ink": f"\n{MARK_INK}", "image": f"\n{MARK_IMAGE}"}.get(kind, "")
+            if bad:
+                mark += f"\n{MARK_GARBLED}"
             out.append(f"--- 第 {i} 頁 ---\n{t}{mark}")
         header = _visual_header([i for i, k in enumerate(kinds, 1) if k == "image"],
                                 [i for i, k in enumerate(kinds, 1) if k == "ink"], "頁")
+        if bad_pages := [i for i, b in enumerate(garbled, 1) if b]:
+            header += (f"\n⚠️ 第 {_page_ranges(bad_pages)} 頁的文字可能有誤(公式的上下標/分數,或字型轉換失敗的亂碼),"
+                       "涉及這些頁的公式或數值請用 view_page 確認。")
         return "\n\n".join(out), header
     if ext in ("pptx", "ppsx"):
         from pptx import Presentation
@@ -477,12 +548,13 @@ def _normalize_url(file_url: str) -> tuple[str, str]:
     u = urlsplit(file_url.strip())
     if u.scheme != "https" or (u.hostname or "").lower() != MOODLE_HOST or u.port not in (None, 443):
         raise MoodleError(f"只接受 https://{MOODLE_HOST}/ 的檔案網址,已拒絕")
-    path = u.path
+    from urllib.parse import quote, unquote
+    path = quote(unquote(u.path), safe="/")
     if path.startswith("/pluginfile.php/"):
         path = "/webservice" + path
     if not path.startswith("/webservice/pluginfile.php/"):
         raise MoodleError("只接受 Moodle pluginfile 檔案網址(請用 list_materials 給的 fileurl)")
-    query = [(k, v) for k, v in parse_qsl(u.query) if k not in ("token", "wstoken")]
+    query = [(k, v) for k, v in parse_qsl(u.query) if k not in ("token", "wstoken", "forcedownload")]
     clean = urlunsplit(("https", MOODLE_HOST, path, urlencode(query), ""))
     download = urlunsplit(("https", MOODLE_HOST, path, urlencode(query + [("token", MOODLE_TOKEN)]), ""))
     return clean, download
@@ -514,9 +586,10 @@ async def _download(clean: str, download: str) -> bytes:
 
 @mcp.tool()
 @safe_tool
-async def read_file(file_url: str, page: int = 1) -> str:
+async def read_file(file_url: str, page: int = 1, pages: str | int | None = None) -> str:
     """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX),每段約 15000 字元,page 是第幾段。file_url 用 list_materials 給的網址。
-    開頭會列出哪些頁有圖片/手寫內容;那些內容文字裡看不到,需要時用 view_page 看圖。"""
+    開頭會列出哪些頁有圖片/手寫內容或文字可能有誤;需要時用 view_page 看圖。
+    已知要看哪幾頁時給 pages(例如 "12-15"、"3,7"),只回傳那些 PDF 頁/投影片,比較省。"""
     clean, download = _normalize_url(file_url)
     if not MOODLE_TOKEN:
         raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
@@ -537,6 +610,16 @@ async def read_file(file_url: str, page: int = 1) -> str:
         cached = (filename, *result)
         _cache_put(clean, cached)
     filename, text, header = cached
+    if pages is not None and str(pages).strip():
+        blocks = re.split(r"\n\n(?=--- (?:第|投影片) \d+)", text)
+        if len(blocks) < 2 and not blocks[0].startswith("--- "):
+            return f"《{filename}》沒有分頁,不能用 pages,請改用 page(段落)。"
+        nums = _parse_pages(pages, len(blocks))
+        picked = "\n\n".join(blocks[n - 1] for n in nums)
+        if len(picked) > PAGE_CHARS:
+            picked = picked[:PAGE_CHARS] + "\n…(太長已截斷,請縮小 pages 範圍)"
+        return "\n\n".join(x for x in (f"《{filename}》第 {_page_ranges(nums)} 頁(共 {len(blocks)} 頁)",
+                                         header, picked) if x)
     chunks = _chunks(text)
     total = len(chunks)
     if page < 1 or page > total:
@@ -573,6 +656,23 @@ def _chunks(text: str) -> list[str]:
     return out
 
 
+def _content_rect(pg):
+    """Page area that has content, plus a small margin: cropping the white margins of A4 handouts
+    gives larger, sharper text for the same image size (= same tokens)."""
+    import pymupdf
+    page = pg.rect
+    box = pymupdf.Rect()
+    for _kind, r in pg.get_bboxlog():
+        r = pymupdf.Rect(r) & page
+        if r.is_empty or (r.width > page.width * 0.97 and r.height > page.height * 0.97):
+            continue                                   # full-page background
+        box |= r
+    if box.is_empty:
+        return page
+    box = (box + (-12, -12, 12, 12)) & page
+    return box if box.width * box.height < page.width * page.height * 0.85 else page
+
+
 def _render_view(ext: str, data: bytes, pages: str | int) -> tuple[list, int, list[int], list[int], str]:
     """CPU-heavy part of view_page (runs in a worker thread)."""
     import pymupdf
@@ -584,8 +684,9 @@ def _render_view(ext: str, data: bytes, pages: str | int) -> tuple[list, int, li
             shown = nums[:MAX_VIEW_PAGES]
             for n in shown:
                 pg = doc[n - 1]
-                zoom = min(2.0, IMAGE_MAX_EDGE / max(pg.rect.width, pg.rect.height))
-                jpg = _to_jpeg(pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False))
+                clip = _content_rect(pg)
+                zoom = min(3.0, IMAGE_MAX_EDGE / max(clip.width, clip.height))
+                jpg = _to_jpeg(pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False))
                 out += [f"--- 第 {n} 頁 ---", Image(data=jpg, format="jpeg")]
         unit = "頁"
     else:
@@ -688,8 +789,7 @@ async def list_assignments(course_id: int | None = None) -> str:
 
 def _file_lines(files: list | None) -> list[str]:
     """Same shape as list_materials so the fileurl can be passed straight to read_file."""
-    return [f"- {f.get('filename')} | {fmt_size(f.get('filesize'))} | {fmt_time(f.get('timemodified'))}\n"
-            f"    {f.get('fileurl')}" for f in files or [] if f.get("filename") not in (None, ".")]
+    return [file_line(f) for f in files or [] if f.get("filename") not in (None, ".")]
 
 
 @mcp.tool()
