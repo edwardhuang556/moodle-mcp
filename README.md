@@ -2,6 +2,48 @@
 
 讓 Claude 透過遠端 MCP(streamable HTTP)**唯讀**存取成大 Moodle 的課程、講義、作業與行事曆。
 
+每個人用**自己的** Moodle 金鑰、部署在**自己的** Render 上,資料不會經過別人的伺服器。
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/edwardhuang556/moodle-mcp)
+
+> ⚠️ 這不是成大官方工具。Moodle 金鑰等同你的帳號存取權,請自己保管好;使用前請自行確認符合學校規範。作者不對使用結果負責。
+
+## 快速部署(約 5 分鐘)
+
+需要:GitHub 帳號、[Render](https://render.com) 帳號(免費方案即可)。
+
+1. 先準備兩個值:
+   - `MOODLE_TOKEN`:你自己的 Moodle 金鑰(Moodle → 偏好設定 → 安全性金鑰 → 「Moodle mobile web service」)。
+   - `MCP_SECRET`:自己產生的一串隨機字串,**至少 32 字元**,只用英文字母、數字、`-`、`_`(說明見下方)。
+2. 按上面的 **Deploy to Render**,登入 Render 後依指示建立服務,出現環境變數欄位時填入上面兩個值。`ATTENDANCE_TOKEN`(點名,選用)可以留空,一樣在安全性金鑰頁面找得到。
+3. 部署完成後,在 Render 服務頁面左上方會看到網址,例如 `https://moodle-mcp-xxxx.onrender.com`。打開 `https://.../health` 看到空白頁(沒有錯誤)就代表成功。
+4. 在 Claude 新增自訂連接器,URL 填:`https://<你的網址>.onrender.com/mcp/<MCP_SECRET>`。
+
+### MCP_SECRET 是什麼?
+
+它是**藏在網址裡的密碼**。這個伺服器放在公開網路上,任何人都連得到;只有網址最後那段跟 `MCP_SECRET` 完全一樣,才會回應,其他路徑一律 404。所以:
+
+- 它不是 Moodle 給的,是你**自己隨便產生**的長亂碼,越長越難猜。
+- 知道完整連接器網址的人,就能用你的身分讀你的 Moodle,**不要分享出去**。外洩就換一個新的(見最下方)。
+
+產生方式(任選一種):
+
+- 用密碼管理器(1Password、Bitwarden、iCloud 鑰匙圈)產生 40 字元、不含符號的密碼。
+- 終端機:`python3 -c "import secrets; print(secrets.token_urlsafe(32))"` 或 `openssl rand -hex 32`。
+
+### 避免休眠:用 cron-job.org 定時戳(選用)
+
+Render 免費方案閒置約 15 分鐘會休眠,下一次呼叫要等 30–60 秒才醒,Claude 有可能因此逾時。可以用免費的定時服務每 10 分鐘戳一次 `/health` 讓它保持清醒:
+
+1. 到 [cron-job.org](https://cron-job.org) 註冊帳號。
+2. **Create cronjob**:
+   - URL:`https://<你的網址>.onrender.com/health`(**不要**填 `/mcp/...` 那個網址,免得把 secret 交給第三方)
+   - Execution schedule:Every 10 minutes
+3. 存檔,之後在 History 看到回應 200 就成功了。
+
+> 注意:Render 免費方案每月共有 750 小時,一個服務全天候開著約 744 小時;如果你還有其他免費服務也一直醒著,時數可能不夠用。
+
+
 ## Tools
 
 | Tool | 說明 | 使用的 wsfunction |
@@ -42,15 +84,13 @@ cp .env.example .env      # 填入 MOODLE_TOKEN 與 MCP_SECRET
 
 MOODLE_TOKEN 取得方式:Moodle → 偏好設定 → 安全性金鑰 → 「Moodle mobile web service」。
 
-## 部署到 Render
-
-1. 用這個 repo 建立 Web Service(Free),或使用 `render.yaml` Blueprint。
-2. 在 Environment 設定 `MOODLE_TOKEN`、`MCP_SECRET`,選用 `ATTENDANCE_TOKEN`。
-3. 在 claude.ai → 設定 → 連接器 → 新增自訂連接器,URL 填 `https://<服務名稱>.onrender.com/mcp/<MCP_SECRET>`。
-
 ## Token 外洩時
 
 1. Moodle → 偏好設定 → 安全性金鑰 → 對該金鑰按「歸零」。
 2. 把新的 token 更新到 Render 的環境變數(Render 會自動重新部署)。
 3. `ATTENDANCE_TOKEN` 外洩時同樣到安全性金鑰頁面,對點名服務那把金鑰按「歸零」並更新 Render。
 4. 如果是 `MCP_SECRET` 外洩:產生新的,更新 Render 環境變數,並在 claude.ai 更新連接器 URL。
+
+## License
+
+[MIT](LICENSE)
