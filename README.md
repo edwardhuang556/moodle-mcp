@@ -16,6 +16,7 @@
    - `MOODLE_TOKEN`:你自己的 Moodle 金鑰(Moodle → 偏好設定 → 安全性金鑰 → 「Moodle mobile web service」)。
    - `MCP_SECRET`:自己產生的一串隨機字串,**至少 32 字元**,只用英文字母、數字、`-`、`_`(說明見下方)。
 2. 按上面的 **Deploy to Render**,登入 Render 後依指示建立服務,出現環境變數欄位時填入上面兩個值。`ATTENDANCE_TOKEN`(點名,選用)可以留空,一樣在安全性金鑰頁面找得到。
+   > ⚠️ 已知問題:`attendance()` 目前測試時還抓不到今天的點名場次與出缺席狀態,原因尚未查明;各課程點名頁面的連結可以正常取得。
 3. 部署完成後,在 Render 服務頁面左上方會看到網址,例如 `https://moodle-mcp-xxxx.onrender.com`。打開 `https://.../health` 看到空白頁(沒有錯誤)就代表成功。
 4. 在 Claude 新增自訂連接器,URL 填:`https://<你的網址>.onrender.com/mcp/<MCP_SECRET>`。
 
