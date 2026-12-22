@@ -3,6 +3,7 @@ services:
     name: moodle-mcp
     runtime: python
     plan: free
+    autoDeployTrigger: off   # copies made with the Deploy to Render button must not follow every push here
     region: singapore
     buildCommand: pip install -r requirements.txt
     startCommand: python server.py
