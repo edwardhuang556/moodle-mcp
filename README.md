@@ -8,9 +8,9 @@
 
 > ⚠️ 這不是成大官方工具。Moodle 金鑰等同你的帳號存取權,請自己保管好;使用前請自行確認符合學校規範。作者不對使用結果負責。
 
-## 快速部署(約 5 分鐘)
+## 快速部署(約 10 分鐘)
 
-需要:GitHub 帳號、[Render](https://render.com) 帳號(免費方案即可)。
+需要:GitHub 帳號、[Render](https://render.com) 帳號(免費方案即可)、[cron-job.org](https://cron-job.org) 帳號(免費)。
 
 1. 先準備兩個值:
    - `MOODLE_TOKEN`:你自己的 Moodle 金鑰(Moodle → 偏好設定 → 安全性金鑰 → 「Moodle mobile web service」)。
@@ -25,7 +25,8 @@
    └────── Render 給你的網址 ──────┘└ 固定 ┘└ 你自己產生的 ┘
    ```
 
-5. 在 Claude 的「設定 → 連接器 → 新增自訂連接器」貼上**第 4 步的網址**,然後問 Claude「列出我的 Moodle 課程」,看到自己的課就完成了。
+5. 在 Claude 的「設定 → 連接器 → 新增自訂連接器」貼上**第 4 步的網址**,然後問 Claude「列出我的 Moodle 課程」,看到自己的課就代表連線成功。
+6. **設定 cron-job.org 定時戳(免費方案必做)**,步驟見下方[避免休眠](#避免休眠)。沒做的話,服務閒置約 15 分鐘就會休眠,之後 Claude 會連不上。
 
 **哪個網址用在哪裡?**
 
@@ -36,7 +37,7 @@
 | `https://moodle-mcp-xxxx.onrender.com` | 只是拿來拼上面兩個;直接打開會顯示 Not Found,這是正常的 |
 | `https://dashboard.render.com/...` | Render 後台,不要貼到 Claude |
 
-連不上時先檢查:有沒有漏掉 `/mcp/`、`MCP_SECRET` 前後有沒有多空格、是不是和 Render 裡填的一模一樣。
+連不上時先檢查:有沒有漏掉 `/mcp/`、`MCP_SECRET` 前後有沒有多空格、是不是和 Render 裡填的一模一樣。如果是「之前能用、隔一陣子就連不上」,多半是服務休眠了:先用瀏覽器打開 `/health` 等它載入完再試,並確認 cron-job.org 有在跑。
 
 ### 更新到新版
 
@@ -54,9 +55,9 @@
 - 用密碼管理器(1Password、Bitwarden、iCloud 鑰匙圈)產生 40 字元、不含符號的密碼。
 - 終端機:`python3 -c "import secrets; print(secrets.token_urlsafe(32))"` 或 `openssl rand -hex 32`。
 
-### 避免休眠:用 cron-job.org 定時戳(選用)
+### 避免休眠
 
-Render 免費方案閒置約 15 分鐘會休眠,下一次呼叫要等 30–60 秒才醒,Claude 有可能因此逾時。可以用免費的定時服務每 10 分鐘戳一次 `/health` 讓它保持清醒:
+Render 免費方案閒置約 15 分鐘會休眠,喚醒要 30–60 秒,Claude 的呼叫往往等不到它醒來就失敗。所以**用免費方案時這一步是必要的**(付費方案不會休眠,可跳過):用免費的定時服務每 10 分鐘戳一次 `/health`,讓它保持清醒。
 
 1. 到 [cron-job.org](https://cron-job.org) 註冊帳號。
 2. **Create cronjob**:
