@@ -12,6 +12,7 @@ import io
 import logging
 import os
 import re
+import tempfile
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -27,8 +28,10 @@ REST_URL = f"https://{MOODLE_HOST}/webservice/rest/server.php"
 TZ = ZoneInfo("Asia/Taipei")
 PAGE_CHARS = 15000
 CACHE_LIMIT = 50 * 1024 * 1024          # ~50MB of extracted text
-MAX_DOWNLOAD = 40 * 1024 * 1024         # refuse files larger than 40MB
-RAW_CACHE_LIMIT = 80 * 1024 * 1024      # ~80MB of downloaded file bytes (for view_page)
+MAX_DOWNLOAD = 200 * 1024 * 1024        # refuse files larger than 200MB
+DISK_CACHE_LIMIT = 400 * 1024 * 1024    # downloaded files live on disk, not in memory (Render free: 512MB RAM)
+DOWNLOAD_WAIT = 45                      # seconds before telling the caller to retry (download goes on)
+ANNOUNCE_CHARS = 2000                   # longer announcements are cut; discussion_id gives the full text
 IMAGE_MAX_EDGE = 1280                   # longest edge of images sent to Claude (~1.5k tokens each)
 MAX_VIEW_PAGES = 5                      # pages (or slides) per view_page call
 MAX_VIEW_IMAGES = 8                     # embedded pictures per view_page call for PPTX
@@ -45,13 +48,8 @@ ALLOWED_FUNCTIONS = frozenset({
     "gradereport_user_get_grade_items",
     "mod_forum_get_forums_by_courses",
     "mod_forum_get_forum_discussions",
+    "mod_forum_get_forum_discussion_posts",
     "mod_assign_get_submission_status",
-})
-# The separate attendance-service token may only call these (it also grants write functions
-# such as mod_attendance_update_user_status, which must never be used).
-ATTENDANCE_FUNCTIONS = frozenset({
-    "mod_attendance_get_courses_with_today_sessions",
-    "mod_attendance_get_session",
 })
 
 def _load_dotenv(path: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")) -> None:
@@ -66,7 +64,6 @@ def _load_dotenv(path: str = os.path.join(os.path.dirname(os.path.abspath(__file
 _load_dotenv()
 MOODLE_TOKEN = os.environ.get("MOODLE_TOKEN", "").strip()
 MCP_SECRET = os.environ.get("MCP_SECRET", "").strip()
-ATTENDANCE_TOKEN = os.environ.get("ATTENDANCE_TOKEN", "").strip()
 
 # httpx logs full request URLs (which may contain the token) at INFO level.
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -76,7 +73,7 @@ log = logging.getLogger("moodle-mcp")
 
 def redact(text: object) -> str:
     s = str(text)
-    for secret in (MOODLE_TOKEN, MCP_SECRET, ATTENDANCE_TOKEN):
+    for secret in (MOODLE_TOKEN, MCP_SECRET):
         if secret:
             s = s.replace(secret, "***")
     return s
@@ -120,16 +117,14 @@ def _unescape_names(obj):
     return obj
 
 
-async def call(wsfunction: str, *, attendance: bool = False, **params):
-    """Call a whitelisted read-only wsfunction with the mobile token (or the attendance token)."""
-    allowed, token, env = ((ATTENDANCE_FUNCTIONS, ATTENDANCE_TOKEN, "ATTENDANCE_TOKEN") if attendance
-                           else (ALLOWED_FUNCTIONS, MOODLE_TOKEN, "MOODLE_TOKEN"))
-    if wsfunction not in allowed:
+async def call(wsfunction: str, **params):
+    """Call a whitelisted read-only wsfunction."""
+    if wsfunction not in ALLOWED_FUNCTIONS:
         raise MoodleError(f"{wsfunction} 不在唯讀白名單內,拒絕呼叫")
-    if not token:
-        raise MoodleError(f"伺服器尚未設定 {env} 環境變數")
+    if not MOODLE_TOKEN:
+        raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
     data: list[tuple[str, str]] = [
-        ("wstoken", token), ("wsfunction", wsfunction), ("moodlewsrestformat", "json")]
+        ("wstoken", MOODLE_TOKEN), ("wsfunction", wsfunction), ("moodlewsrestformat", "json")]
     _flatten("", params, data)
     try:
         async with _client(30) as client:
@@ -152,7 +147,7 @@ async def call(wsfunction: str, *, attendance: bool = False, **params):
             f"學校的 Moodle 沒有開放 {wsfunction} 給這個 token(accessexception)。"
             f"這是校方 web service 權限設定,無法從這裡解決。原始訊息:{msg}")
     if code == "invalidtoken":
-        raise MoodleError(f"Moodle token 無效或已被重設,請更新 {env}")
+        raise MoodleError("Moodle token 無效、過期或已被重設,請到 Moodle 安全性金鑰頁面取得新的並更新 MOODLE_TOKEN")
     raise MoodleError(f"Moodle 錯誤 {code}:{msg}")
 
 
@@ -166,21 +161,26 @@ def fmt_date(ts) -> str:
     return datetime.fromtimestamp(int(ts), TZ).strftime("%Y-%m-%d") if ts else "-"
 
 
-def short_url(url: str | None) -> str:
-    """Readable file URL: no /webservice, no ?forcedownload=1, no %-escapes (read_file/view_page
-    accept it back as is). Percent-encoded CJK costs ~9 characters per character."""
+def short_ref(url: str | None) -> str:
+    """Moodle file URL -> short path that read_file/view_page accept back. Host, /webservice,
+    ?forcedownload=1 and %-escapes are dropped, and so is "mod_resource/content" (most files):
+      .../pluginfile.php/2184562/mod_resource/content/0/HW1.pdf -> 2184562/0/HW1.pdf
+      .../pluginfile.php/2143813/mod_forum/attachment/657521/a.pdf -> 2143813/mod_forum/attachment/657521/a.pdf
+    Any other URL is returned unchanged."""
     from urllib.parse import unquote
     if not url:
         return ""
     u = urlsplit(url)
-    path = u.path.replace("/webservice/pluginfile.php/", "/pluginfile.php/", 1)
-    query = urlencode([(k, v) for k, v in parse_qsl(u.query) if k not in ("forcedownload", "token")])
-    return unquote(urlunsplit((u.scheme, u.netloc, path, query, "")))
+    m = re.fullmatch(r"(?:/webservice)?/pluginfile\.php/(\d+/.+)", u.path)
+    extra = [k for k, _ in parse_qsl(u.query) if k not in ("forcedownload", "token")]
+    if (u.hostname or "").lower() != MOODLE_HOST or not m or extra:
+        return url
+    return unquote(re.sub(r"^(\d+)/mod_resource/content/(\d+)/", r"\1/\2/", m[1]))
 
 
 def file_line(f: dict, indent: str = "") -> str:
-    return (f"{indent}• {f.get('filename')}({fmt_size(f.get('filesize'))},{fmt_date(f.get('timemodified'))})\n"
-            f"{indent}  {short_url(f.get('fileurl'))}")
+    """One line per file; the path ends with the file name."""
+    return f"{indent}• {short_ref(f.get('fileurl'))} ({fmt_size(f.get('filesize'))},{fmt_date(f.get('timemodified'))})"
 
 
 def fmt_size(n) -> str:
@@ -200,10 +200,10 @@ def html_to_text(html: str | None, keep_links: bool = False) -> str:
     s = re.sub(r"(?is)<(script|style).*?</\1>", "", html)
     if keep_links:
         def _a(m):
-            href, text = m.group(1), re.sub(r"<[^>]+>", "", m.group(2)).strip()
+            href, text = short_ref(m.group(1)), re.sub(r"<[^>]+>", "", m.group(2)).strip()
             return f"{text} ({href})" if text and text != href else href
         s = re.sub(r'(?is)<a\s[^>]*?href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)</a>', _a, s)
-        s = re.sub(r'(?is)<img\s[^>]*?src\s*=\s*["\']([^"\']+)["\'][^>]*>', r"[圖片: \1]", s)
+        s = re.sub(r'(?is)<img\s[^>]*?src\s*=\s*["\']([^"\']+)["\'][^>]*>', lambda m: f"[圖片: {short_ref(m.group(1))}]", s)
     s = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h\d|tr)>", "\n", s)
     s = re.sub(r"(?i)<li[^>]*>", "• ", s)
     s = htmllib.unescape(re.sub(r"<[^>]+>", "", s)).replace("\xa0", " ")
@@ -237,6 +237,28 @@ async def my_courses() -> dict[int, str]:
     return {int(c["id"]): c.get("fullname", "") for c in courses}
 
 
+def split_current(courses: list[dict], now: float | None = None) -> tuple[list[dict], list[dict]]:
+    """(current, past) courses, by date, so nothing needs changing when a new semester starts.
+    A course stays current for 30 days after it ends (final grades arrive late). Courses without an
+    end date are assumed to last half a year. Between semesters, fall back to the latest ones."""
+    now, day = now or time.time(), 86400
+
+    def end(c):
+        return c.get("enddate") or (c.get("startdate") or 0) + 184 * day
+    current = [c for c in courses if end(c) + 30 * day >= now]
+    if not current and courses:
+        latest = max(c.get("startdate") or 0 for c in courses)
+        current = [c for c in courses if (c.get("startdate") or 0) == latest]
+    ids = {c["id"] for c in current}
+    return current, [c for c in courses if c["id"] not in ids]
+
+
+async def current_courses() -> dict[int, str]:
+    """This semester's courses only: the default scope of tools called without a course_id."""
+    courses = await call("core_enrol_get_users_courses", userid=await my_userid())
+    return {int(c["id"]): c.get("fullname", "") for c in split_current(courses)[0]}
+
+
 def safe_tool(fn):
     """Turn any exception into a readable, token-free message instead of crashing."""
     import functools
@@ -268,20 +290,23 @@ mcp = FastMCP(
 @mcp.tool()
 @safe_tool
 async def list_courses() -> str:
-    """列出我在成大 Moodle 修的所有課程(含 course_id)。"""
+    """列出我在成大 Moodle 的課程(含 course_id),分本學期與過去學期。其他工具不給 course_id 時只查本學期。"""
     courses = await call("core_enrol_get_users_courses", userid=await my_userid())
     if not courses:
         return "沒有找到任何課程。"
-    lines = [f"共 {len(courses)} 門課:"]
-    for c in sorted(courses, key=lambda c: -(c.get("startdate") or 0)):
-        lines.append(f"- [{c['id']}] {c.get('fullname')} ({c.get('shortname')})")
+    lines = []
+    for title, group in zip(("本學期", "過去學期"), split_current(courses)):
+        if group:
+            lines.append(f"{title} {len(group)} 門課:")
+            lines += [f"- [{c['id']}] {c.get('fullname')} ({c.get('shortname')})"
+                      for c in sorted(group, key=lambda c: -(c.get("startdate") or 0))]
     return "\n".join(lines)
 
 
 @mcp.tool()
 @safe_tool
 async def list_materials(course_id: int) -> str:
-    """依章節列出課程的所有模組與檔案(檔名、大小、修改日期、網址)。網址可直接交給 read_file(轉文字)或 view_page(看圖,圖片檔也行)。"""
+    """依章節列出課程的所有模組與檔案(大小、修改日期)。檔案以「2184562/0/檔名.pdf」這種路徑表示,整串原樣交給 read_file(轉文字)或 view_page(看圖,圖片檔也行)。"""
     sections = await call("core_course_get_contents", courseid=course_id)
     lines: list[str] = []
     for sec in sections:
@@ -290,8 +315,16 @@ async def list_materials(course_id: int) -> str:
             continue
         lines.append(f"\n## {sec.get('name') or '(未命名章節)'}")
         for m in mods:
+            contents = m.get("contents") or []
+            if m.get("modname") == "resource" and len(contents) == 1 and contents[0].get("type") == "file":
+                # The usual case fits on one line; show the title only if the file name doesn't already say it.
+                f, title = contents[0], (m.get("name") or "").strip()
+                stem = (f.get("filename") or "").rsplit(".", 1)[0]
+                same = re.sub(r"[\W_]+", "", title).lower() == re.sub(r"[\W_]+", "", stem).lower()
+                lines.append(file_line(f) if same else f"• {title}:{file_line(f)[2:]}")
+                continue
             lines.append(f"- [{m.get('modname')}] {m.get('name')}")
-            for f in m.get("contents") or []:
+            for f in contents:
                 if f.get("type") == "file":
                     lines.append(file_line(f, "  "))
                 elif f.get("type") == "url":
@@ -302,8 +335,11 @@ async def list_materials(course_id: int) -> str:
 # ---------- file reading ----------
 _cache: OrderedDict[str, tuple[str, str, str]] = OrderedDict()   # key -> (filename, text, header)
 _cache_bytes = 0
-_raw_cache: OrderedDict[str, bytes] = OrderedDict()         # key -> downloaded file bytes
-_raw_bytes = 0
+_disk_cache: OrderedDict[str, tuple[str, int]] = OrderedDict()   # key -> (path, size)
+_disk_bytes = 0
+_tmpdir = tempfile.TemporaryDirectory(prefix="moodle-mcp-")
+_heavy_lock = asyncio.Lock()
+_downloads: dict[str, asyncio.Task] = {}                         # key -> running download
 
 
 def _cache_get(key: str):
@@ -325,28 +361,77 @@ def _cache_put(key: str, value: tuple[str, str, str]) -> None:
         _cache_bytes -= len(old[1].encode())
 
 
-def _raw_put(key: str, data: bytes) -> None:
-    global _raw_bytes
-    if len(data) > RAW_CACHE_LIMIT or key in _raw_cache:
-        return
-    _raw_cache[key] = data
-    _raw_bytes += len(data)
-    while _raw_bytes > RAW_CACHE_LIMIT:
-        _, old = _raw_cache.popitem(last=False)
-        _raw_bytes -= len(old)
+def _disk_put(key: str, path: str, size: int) -> None:
+    global _disk_bytes
+    _disk_cache[key] = (path, size)
+    _disk_bytes += size
+    while _disk_bytes > DISK_CACHE_LIMIT and len(_disk_cache) > 1:
+        _, (old, old_size) = _disk_cache.popitem(last=False)
+        _disk_bytes -= old_size
+        os.unlink(old)
 
 
-def _ppsx_to_pptx(data: bytes) -> bytes:
-    """A .ppsx is a .pptx with a different main content type; patch it so python-pptx accepts it."""
+def _open_pptx(path: str):
+    """Open a .pptx/.ppsx without loading its pictures and videos (they can be 100MB+): each media
+    file is replaced by "@<name in zip>", which _media_bytes() reads back when it's needed.
+    A .ppsx only differs in its main content type; patch it so python-pptx accepts it."""
     import zipfile
-    src, out = zipfile.ZipFile(io.BytesIO(data)), io.BytesIO()
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
-        for item in src.infolist():
-            content = src.read(item.filename)
-            if item.filename == "[Content_Types].xml":
-                content = content.replace(b"slideshow.main+xml", b"presentation.main+xml")
-            dst.writestr(item, content)
-    return out.getvalue()
+    from pptx import Presentation
+    out = io.BytesIO()
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as dst:
+        for name in src.namelist():
+            if name.startswith(("ppt/media/", "ppt/embeddings/")):
+                content = b"@" + name.encode()
+            else:
+                content = src.read(name)
+                if name == "[Content_Types].xml":
+                    content = content.replace(b"slideshow.main+xml", b"presentation.main+xml")
+            dst.writestr(name, content)
+    out.seek(0)
+    return Presentation(out)
+
+
+def _media_bytes(path: str, blob: bytes) -> bytes:
+    """Real bytes of a picture from a presentation opened with _open_pptx."""
+    import zipfile
+    if not blob.startswith(b"@ppt/"):
+        return blob
+    with zipfile.ZipFile(path) as z:
+        return z.read(blob[1:].decode())
+
+
+async def _run_heavy(fn, *args):
+    """Run file parsing in a worker thread, one at a time, and give the memory back afterwards.
+    Parsed presentations are full of reference cycles, and glibc keeps freed memory; without this
+    the process grows by tens of MB per file until it hits Render's 512MB limit."""
+    def work():
+        import ctypes
+        import gc
+        try:
+            return fn(*args)
+        finally:
+            gc.collect()
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except (OSError, AttributeError):      # not glibc (macOS, Alpine)
+                pass
+    async with _heavy_lock:
+        return await asyncio.to_thread(work)
+
+
+def _shape_texts(shapes) -> list[str]:
+    """Text of all shapes, including tables and shapes nested in groups."""
+    from pptx.shapes.group import GroupShape        # sh.shape_type raises on unknown shapes
+    out = []
+    for sh in shapes:
+        if isinstance(sh, GroupShape):
+            out += _shape_texts(sh.shapes)
+        elif getattr(sh, "has_table", False):
+            rows = [" | ".join(" ".join(c.text.split()) for c in row.cells) for row in sh.table.rows]
+            out += [x for x in rows if x.replace("|", "").strip()]
+        elif sh.has_text_frame and sh.text_frame.text.strip():
+            out.append(sh.text_frame.text)
+    return out
 
 
 SCAN_WARNING = "⚠️ 這份 PDF 可能是掃描檔,文字幾乎抽不到,請用 view_page 看圖(一次最多 5 頁,例如 pages=\"1-5\")。"
@@ -544,10 +629,10 @@ def _visual_header(image_pages: list[int], ink_pages: list[int], unit: str) -> s
 
 def _slide_pictures(shapes) -> list:
     """Picture shapes on a slide, including those nested in groups."""
-    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.shapes.group import GroupShape        # sh.shape_type raises on unknown shapes
     pics = []
     for sh in shapes:
-        if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+        if isinstance(sh, GroupShape):
             pics.extend(_slide_pictures(sh.shapes))
         else:
             try:
@@ -575,12 +660,12 @@ def _blob_to_jpeg(blob: bytes) -> bytes:
         return _to_jpeg(pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False))
 
 
-def _extract(filename: str, data: bytes) -> tuple[str, str] | None:
+def _extract(filename: str, path: str) -> tuple[str, str] | None:
     """Returns (text, header); header lists warnings and pages that need view_page."""
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext == "pdf":
         import pymupdf
-        with pymupdf.open(stream=data, filetype="pdf") as doc:
+        with pymupdf.open(path, filetype="pdf") as doc:
             texts, garbled = map(list, zip(*(_pdf_page_text(pg) for pg in doc))) if doc.page_count else ([], [])
             scanned = sum(map(len, texts)) / max(1, len(texts)) < 50
             kinds = [None] * len(texts) if scanned else [_pdf_page_kind(pg) for pg in doc]
@@ -602,12 +687,9 @@ def _extract(filename: str, data: bytes) -> tuple[str, str] | None:
                        "涉及這些頁的公式或數值請用 view_page 確認。")
         return "\n\n".join(out), header
     if ext in ("pptx", "ppsx"):
-        from pptx import Presentation
-        if ext == "ppsx":
-            data = _ppsx_to_pptx(data)
         out, total, pic_slides = [], 0, []
-        for i, slide in enumerate(Presentation(io.BytesIO(data)).slides, 1):
-            texts = [sh.text_frame.text for sh in slide.shapes if sh.has_text_frame and sh.text_frame.text.strip()]
+        for i, slide in enumerate(_open_pptx(path).slides, 1):
+            texts = _shape_texts(slide.shapes)
             if slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip():
                 texts.append("[備註] " + slide.notes_slide.notes_text_frame.text)
             total += sum(len(t.strip()) for t in texts)
@@ -621,7 +703,7 @@ def _extract(filename: str, data: bytes) -> tuple[str, str] | None:
         return "\n\n".join(out), header
     if ext == "docx":
         from docx import Document
-        doc = Document(io.BytesIO(data))
+        doc = Document(path)
         parts = [p.text for p in doc.paragraphs if p.text.strip()]
         for t in doc.tables:
             for row in t.rows:
@@ -636,50 +718,80 @@ def _extract(filename: str, data: bytes) -> tuple[str, str] | None:
 
 
 def _normalize_url(file_url: str) -> tuple[str, str]:
-    """Validate host and return (cache_key_url, download_url_with_token)."""
-    u = urlsplit(file_url.strip())
-    if u.scheme != "https" or (u.hostname or "").lower() != MOODLE_HOST or u.port not in (None, 443):
-        raise MoodleError(f"只接受 https://{MOODLE_HOST}/ 的檔案網址,已拒絕")
+    """Accept a short_ref path or a full URL; validate and return (cache_key_url, download_url_with_token)."""
     from urllib.parse import quote, unquote
+    file_url = file_url.strip()
+    if re.match(r"\d+/", file_url):
+        ref = re.sub(r"^(\d+)/(\d+)/", r"\1/mod_resource/content/\2/", file_url)
+        file_url = f"https://{MOODLE_HOST}/pluginfile.php/{quote(ref, safe='/')}"
+    u = urlsplit(file_url)
+    if u.scheme != "https" or (u.hostname or "").lower() != MOODLE_HOST or u.port not in (None, 443):
+        raise MoodleError(f"只接受 https://{MOODLE_HOST}/ 的檔案網址或 list_materials 給的路徑,已拒絕")
     path = quote(unquote(u.path), safe="/")
+    if ".." in path.split("/"):
+        raise MoodleError("檔案路徑不合法,已拒絕")
     if path.startswith("/pluginfile.php/"):
         path = "/webservice" + path
     if not path.startswith("/webservice/pluginfile.php/"):
-        raise MoodleError("只接受 Moodle pluginfile 檔案網址(請用 list_materials 給的 fileurl)")
+        raise MoodleError("只接受 Moodle pluginfile 檔案網址(請用 list_materials 給的路徑)")
     query = [(k, v) for k, v in parse_qsl(u.query) if k not in ("token", "wstoken", "forcedownload")]
     clean = urlunsplit(("https", MOODLE_HOST, path, urlencode(query), ""))
     download = urlunsplit(("https", MOODLE_HOST, path, urlencode(query + [("token", MOODLE_TOKEN)]), ""))
     return clean, download
 
 
-async def _download(clean: str, download: str) -> bytes:
-    if (hit := _raw_cache.get(clean)) is not None:
-        _raw_cache.move_to_end(clean)
-        return hit
+async def _download(clean: str, download: str) -> str:
+    """Path of the downloaded file. The download runs as its own task: if it takes too long the
+    caller is asked to retry and finds the file ready, and parallel calls share one download."""
+    if (hit := _disk_cache.get(clean)) is not None:
+        _disk_cache.move_to_end(clean)
+        return hit[0]
+    task = _downloads.get(clean)
+    if task is None:
+        task = _downloads[clean] = asyncio.create_task(_download_to_disk(clean, download))
+
+        def done(t):
+            _downloads.pop(clean, None)
+            t.cancelled() or t.exception()      # mark as retrieved even if nobody is waiting any more
+        task.add_done_callback(done)
     try:
-        async with _client(60) as client:
-            async with client.stream("GET", download) as r:
+        return await asyncio.wait_for(asyncio.shield(task), DOWNLOAD_WAIT)
+    except asyncio.TimeoutError:
+        raise MoodleError("檔案較大,還在下載中,請過一會兒用同樣的參數再呼叫一次") from None
+
+
+async def _download_to_disk(clean: str, download: str) -> str:
+    too_big = f"檔案超過 {MAX_DOWNLOAD // 2**20}MB,不處理。連結:{clean}"
+    fd, path = tempfile.mkstemp(dir=_tmpdir.name)
+    size = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            async with _client(60) as client, client.stream("GET", download) as r:
                 if r.status_code != 200:
                     raise MoodleError(f"下載失敗,HTTP {r.status_code}")
-                ctype = r.headers.get("content-type", "")
-                buf = bytearray()
+                if int(r.headers.get("content-length") or 0) > MAX_DOWNLOAD:
+                    raise MoodleError(too_big)
+                if "json" in r.headers.get("content-type", ""):
+                    body = (await r.aread())[:300].decode(errors="replace")
+                    raise MoodleError(f"Moodle 拒絕下載:{redact(body)}")
                 async for chunk in r.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > MAX_DOWNLOAD:
-                        raise MoodleError(f"檔案超過 {MAX_DOWNLOAD // 2**20}MB,不處理。連結:{clean}")
-    except httpx.HTTPError as e:
-        raise MoodleError(f"下載失敗:{type(e).__name__}: {redact(e)}") from None
-    if "json" in ctype:
-        raise MoodleError(f"Moodle 拒絕下載:{redact(bytes(buf[:300]).decode(errors='replace'))}")
-    data = bytes(buf)
-    _raw_put(clean, data)
-    return data
+                    size += len(chunk)
+                    if size > MAX_DOWNLOAD:
+                        raise MoodleError(too_big)
+                    out.write(chunk)
+    except BaseException as e:
+        os.unlink(path)
+        if isinstance(e, httpx.HTTPError):
+            raise MoodleError(f"下載失敗:{type(e).__name__}: {redact(e)}") from None
+        raise
+    _disk_put(clean, path, size)
+    return path
 
 
 @mcp.tool()
 @safe_tool
 async def read_file(file_url: str, page: int = 1, pages: str | int | None = None) -> str:
-    """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX),每段約 15000 字元,page 是第幾段。file_url 用 list_materials 給的網址。
+    """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX),每段約 15000 字元,page 是第幾段。file_url 用其他工具列出的檔案路徑(完整網址也行)。
     開頭會列出哪些頁有圖片/手寫內容或文字可能有誤;需要時用 view_page 看圖。
     已知要看哪幾頁時給 pages(例如 "12-15"、"3,7"),只回傳那些 PDF 頁/投影片,比較省。"""
     clean, download = _normalize_url(file_url)
@@ -695,8 +807,8 @@ async def read_file(file_url: str, page: int = 1, pages: str | int | None = None
             return f"《{filename}》是圖片檔,請用 view_page(file_url) 直接看圖。"
         if ext not in ("pdf", "pptx", "ppsx", "docx"):
             return f"不支援轉文字的格式:{filename}\n連結:{clean}"
-        data = await _download(clean, download)
-        result = await asyncio.to_thread(_extract, filename, data)
+        path = await _download(clean, download)
+        result = await _run_heavy(_extract, filename, path)
         if result is None:
             return f"不支援轉文字的格式:{filename}\n連結:{clean}"
         cached = (filename, *result)
@@ -765,12 +877,12 @@ def _content_rect(pg):
     return box if box.width * box.height < page.width * page.height * 0.85 else page
 
 
-def _render_view(ext: str, data: bytes, pages: str | int) -> tuple[list, int, list[int], list[int], str]:
+def _render_view(ext: str, path: str, pages: str | int) -> tuple[list, int, list[int], list[int], str]:
     """CPU-heavy part of view_page (runs in a worker thread)."""
     import pymupdf
     out: list = []
     if ext == "pdf":
-        with pymupdf.open(stream=data, filetype="pdf") as doc:
+        with pymupdf.open(path, filetype="pdf") as doc:
             total = doc.page_count
             nums = _parse_pages(pages, total)
             shown = nums[:MAX_VIEW_PAGES]
@@ -782,10 +894,7 @@ def _render_view(ext: str, data: bytes, pages: str | int) -> tuple[list, int, li
                 out += [f"--- 第 {n} 頁 ---", Image(data=jpg, format="jpeg")]
         unit = "頁"
     else:
-        from pptx import Presentation
-        if ext == "ppsx":
-            data = _ppsx_to_pptx(data)
-        slides = Presentation(io.BytesIO(data)).slides
+        slides = _open_pptx(path).slides
         total = len(slides)
         nums = _parse_pages(pages, total)
         shown, budget, skipped = [], MAX_VIEW_IMAGES, 0
@@ -803,7 +912,7 @@ def _render_view(ext: str, data: bytes, pages: str | int) -> tuple[list, int, li
                     out.append(f"(這張還有 {len(pics) - k} 張圖片超過單次上限 {MAX_VIEW_IMAGES} 張,未顯示)")
                     break
                 try:
-                    out.append(Image(data=_blob_to_jpeg(sh.image.blob), format="jpeg"))
+                    out.append(Image(data=_blob_to_jpeg(_media_bytes(path, sh.image.blob)), format="jpeg"))
                     budget -= 1
                 except Exception:  # noqa: BLE001  (EMF/WMF and other formats PyMuPDF can't decode)
                     skipped += 1
@@ -828,18 +937,21 @@ async def view_page(file_url: str, pages: str | int = "1"):
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext not in ("pdf", "pptx", "ppsx") + IMAGE_EXTS:
         return f"view_page 只支援 PDF / PPTX / PPSX 與圖片檔:{filename}"
-    data = await _download(clean, download)
+    path = await _download(clean, download)
     if ext in IMAGE_EXTS:
         try:
-            jpg = await asyncio.to_thread(_blob_to_jpeg, data)
+            jpg = await _run_heavy(lambda: _blob_to_jpeg(open(path, "rb").read()))
         except Exception:  # noqa: BLE001
             return f"《{filename}》圖片格式無法轉換。連結:{clean}"
         return [f"《{filename}》", Image(data=jpg, format="jpeg")]
-    out, total, nums, shown, unit = await asyncio.to_thread(_render_view, ext, data, pages)
+    out, total, nums, shown, unit = await _run_heavy(_render_view, ext, path, pages)
     head = f"《{filename}》共 {total} {unit},顯示第 {_page_ranges(shown)} {unit}"
     if rest := nums[len(shown):]:
         head += f"。單次上限已到,其餘({_page_ranges(rest)})請再呼叫一次"
     return [head] + out
+
+
+_final: set[int] = set()        # assignments known to be submitted and closed
 
 
 def _submission_label(status: dict | Exception | None) -> str:
@@ -856,31 +968,38 @@ def _submission_label(status: dict | Exception | None) -> str:
 
 @mcp.tool()
 @safe_tool
-async def list_assignments(course_id: int | None = None) -> str:
-    """列出作業、截止時間(Asia/Taipei)與已交/未交狀態。不給 course_id 則列出所有課程的作業。題目內容用 get_assignment 讀。"""
-    params = {"courseids": [course_id]} if course_id else {}
-    data = await call("mod_assign_get_assignments", **params)
-    all_assigns = [a for c in data.get("courses", []) for a in c.get("assignments") or []]
-    # Few assignments: check all. Many: only those not yet due or due within the past 7 days.
-    now = int(time.time())
-    check = [a for a in all_assigns
-             if len(all_assigns) <= 40 or not a.get("duedate") or a["duedate"] >= now - 7 * 86400]
+async def list_assignments(course_id: int | None = None, include_done: bool = False) -> str:
+    """列出作業、截止時間(Asia/Taipei)與已交/未交狀態。不給 course_id 則查本學期所有課程。
+    預設省略「已交且已截止」的作業,include_done=true 才全列。題目內容用 get_assignment 讀。"""
+    cids = [course_id] if course_id else list(await current_courses())
+    if not cids:
+        return "沒有找到任何課程。"
+    data = await call("mod_assign_get_assignments", courseids=cids)
+    now = time.time()
+    check = [a for c in data.get("courses", []) for a in c.get("assignments") or [] if a["id"] not in _final]
     results = await gather_limited(call("mod_assign_get_submission_status", assignid=a["id"]) for a in check)
-    status = {a["id"]: r for a, r in zip(check, results)}
-    lines = []
+    label = {a["id"]: _submission_label(r) for a, r in zip(check, results)}
+    # Submitted and past the cut-off: the status can't change any more, so don't ask again next time.
+    _final.update(a["id"] for a in check if label[a["id"]] == "已交" and 0 < (a.get("cutoffdate") or 0) < now)
+    lines, hidden = [], 0
     for c in data.get("courses", []):
-        assigns = c.get("assignments") or []
-        if not assigns:
-            continue
-        lines.append(f"\n## [{c.get('id')}] {c.get('fullname')}")
-        for a in sorted(assigns, key=lambda a: a.get("duedate") or 0):
-            lines.append(f"- [{a['id']}] {a.get('name')}|截止:{fmt_time(a.get('duedate'))}"
-                         f"|最後期限:{fmt_time(a.get('cutoffdate'))}|{_submission_label(status.get(a['id']))}")
+        rows = []
+        for a in sorted(c.get("assignments") or [], key=lambda a: a.get("duedate") or 0):
+            state, due, cutoff = label.get(a["id"], "已交"), a.get("duedate") or 0, a.get("cutoffdate") or 0
+            if not include_done and state in ("已交", "免線上繳交") and 0 < due < now:
+                hidden += 1
+                continue
+            rows.append(f"- [{a['id']}] {(a.get('name') or '').strip()}|截止:{fmt_time(due)}"
+                        + (f"|最後期限:{fmt_time(cutoff)}" if cutoff and cutoff - due > 3600 else "") + f"|{state}")
+        if rows:
+            lines += [f"\n## [{c.get('id')}] {c.get('fullname')}", *rows]
+    if hidden:
+        lines.append(f"\n(另有 {hidden} 份已交且已截止,未列出;include_done=true 可看全部)")
     return "\n".join(lines).strip() or "沒有找到作業。"
 
 
 def _file_lines(files: list | None) -> list[str]:
-    """Same shape as list_materials so the fileurl can be passed straight to read_file."""
+    """Same shape as list_materials so the path can be passed straight to read_file."""
     return [file_line(f) for f in files or [] if f.get("filename") not in (None, ".")]
 
 
@@ -888,7 +1007,7 @@ def _file_lines(files: list | None) -> list[str]:
 @safe_tool
 async def get_assignment(assign_id: int) -> str:
     """讀取一份作業:題目說明(保留連結)、題目附件、我的繳交狀態(是否已交、遲交、分數、老師回饋)。
-    assign_id 見 list_assignments 的 [數字];附件 fileurl 可直接交給 read_file / view_page。"""
+    assign_id 見 list_assignments 的 [數字];附件路徑可直接交給 read_file / view_page。"""
     courses = await my_courses()
     data, status = await asyncio.gather(
         call("mod_assign_get_assignments", courseids=list(courses)),
@@ -1000,13 +1119,30 @@ async def grades(course_id: int | None = None) -> str:
     return "\n".join(lines)
 
 
+def _post_body(p: dict, max_chars: int | None = None) -> str:
+    """Text of a forum post (links kept) followed by its attachments."""
+    body = html_to_text(p.get("message"), keep_links=True)
+    if max_chars and len(body) > max_chars:
+        body = body[:max_chars] + f"…(已截斷,全文用 discussion_id={p.get('discussion')})"
+    return "\n".join([body, *(f"附件{x}" for x in _file_lines(p.get("attachments")))])
+
+
 @mcp.tool()
 @safe_tool
-async def announcements(course_id: int | None = None, limit: int = 10) -> str:
-    """列出課程公告(公佈欄)的最新討論串。不給 course_id 則查所有課程並依時間排序。"""
+async def announcements(course_id: int | None = None, limit: int = 10, discussion_id: int | None = None) -> str:
+    """列出課程公告(公佈欄)的最新討論串與附件(附件路徑可直接交給 read_file / view_page)。
+    不給 course_id 則查本學期所有課程並依時間排序。給 discussion_id:讀該則公告的全文與回覆。"""
+    if discussion_id:
+        data = await call("mod_forum_get_forum_discussion_posts", discussionid=discussion_id)
+        posts = sorted(data.get("posts") or [], key=lambda p: p.get("created") or 0)
+        return "\n\n".join(
+            f"## {html_to_text(p.get('subject'))}\n發文者:{(p.get('userfullname') or '').strip()}|"
+            f"時間:{fmt_time(p.get('created'))}\n" + _post_body(p) for p in posts) or "找不到這則公告。"
     limit = max(1, min(int(limit), 50))
-    names = await my_courses()
+    names = await (my_courses() if course_id else current_courses())
     cids = [course_id] if course_id else list(names)
+    if not cids:
+        return "沒有找到任何課程。"
     forums = await call("mod_forum_get_forums_by_courses", courseids=cids)
     news = [f for f in forums if f.get("type") == "news"]
     if not news:
@@ -1024,9 +1160,9 @@ async def announcements(course_id: int | None = None, limit: int = 10) -> str:
     posts.sort(key=lambda p: p[0], reverse=True)
     lines = []
     for ts, cid, d in posts[:limit]:
-        body = html_to_text(d.get("message"))
-        if len(body) > 2000:
-            body = body[:2000] + "…(已截斷)"
+        body = _post_body(d, ANNOUNCE_CHARS)
+        if n := int(d.get("numreplies") or 0):
+            body += f"\n({n} 則回覆,用 discussion_id={d.get('discussion')} 看)"
         lines.append(f"## {html_to_text(d.get('subject') or d.get('name'))}\n"
                      f"課程:{names.get(cid, cid)}|發文者:{(d.get('userfullname') or '').strip()}|"
                      f"時間:{fmt_time(ts)}\n{body}")
@@ -1053,78 +1189,24 @@ async def upcoming_events(days: int = 14) -> str:
     return "\n".join(lines)
 
 
-async def _attendance_pages() -> dict[int, tuple[str, str, str]]:
-    """attendance instance id -> (course name, activity name, view.php URL). Read-only."""
-    names = await my_courses()
-    contents = await gather_limited(call("core_course_get_contents", courseid=cid) for cid in names)
-    pages = {}
-    for cid, secs in zip(names, contents):
-        if isinstance(secs, Exception):
-            continue
-        for sec in secs:
-            for m in sec.get("modules") or []:
-                if m.get("modname") == "attendance":
-                    url = m.get("url") or f"https://{MOODLE_HOST}/mod/attendance/view.php?id={m['id']}"
-                    pages[int(m["instance"])] = (names[cid], m.get("name", "點名"), url)
-    return pages
-
-
-async def _my_attendance_status(session_id: int, uid: int) -> str:
-    """Only my own status is extracted; the session payload may contain the whole class."""
-    try:
-        sess = await call("mod_attendance_get_session", attendance=True, sessionid=session_id)
-    except MoodleError as e:
-        return f"查不到({redact(e)[:60]})"
-    statuses = {int(s["id"]): s for s in sess.get("statuses") or [] if "id" in s}
-    mine = [x for x in sess.get("attendance_log") or [] if int(x.get("studentid", -1)) == uid]
-    if not mine:
-        return "尚無紀錄"
-    st = statuses.get(int(mine[-1].get("statusid", -1)), {})
-    label = st.get("description") or st.get("acronym") or f"狀態 {mine[-1].get('statusid')}"
-    remarks = html_to_text(mine[-1].get("remarks"))
-    return label + (f"(備註:{remarks})" if remarks else "")
-
-
 @mcp.tool()
 @safe_tool
 async def attendance() -> str:
-    """點名:今天有點名的場次(時間、老師是否已點名、能否自行簽到、我的出缺席狀態),
-    以及每門課點名頁面的連結(用瀏覽器打開即可簽到或看整學期紀錄)。"""
-    uid = await my_userid()
-    data, pages = await asyncio.gather(
-        call("mod_attendance_get_courses_with_today_sessions", attendance=True, userid=uid),
-        _attendance_pages(), return_exceptions=True)
-    if isinstance(pages, BaseException):
-        pages = {}
-    today_err = None
-    if isinstance(data, BaseException):
-        today_err, data = redact(data), []
-    if isinstance(data, dict):
-        data = data.get("courses") or []
-    lines = []
-    for c in data or []:
-        for inst in c.get("attendance_instances") or []:
-            link = pages.get(int(inst.get("id") or 0), ("", "", ""))[2]
-            for s in inst.get("today_sessions") or []:
-                start, dur = int(s.get("sessdate") or 0), int(s.get("duration") or 0)
-                end = datetime.fromtimestamp(start + dur, TZ).strftime("%H:%M") if start else "?"
-                desc = html_to_text(s.get("description"))
-                lines.append(
-                    f"- {c.get('fullname') or c.get('shortname')}|{inst.get('name')}\n"
-                    f"    時間:{fmt_time(start)} ~ {end}"
-                    f"|{'老師已點名' if int(s.get('lasttaken') or 0) else '老師尚未點名'}"
-                    f"|{'開放自行簽到' if int(s.get('studentscanmark') or 0) else '不開放自行簽到'}\n"
-                    f"    我的狀態:{await _my_attendance_status(int(s['id']), uid)}"
-                    + (f"\n    說明:{desc[:200]}" if desc else "")
-                    + (f"\n    點名頁面:{link}" if link else ""))
-    if today_err:
-        out = [f"⚠️ 查不到今天的點名場次:{today_err}"]
-    else:
-        out = ["## 今天有點名的場次", *lines] if lines else ["今天沒有任何點名場次。"]
-    if pages:
-        out += ["", "## 各課程點名頁面(可加到手機主畫面當捷徑)"]
-        out += [f"- {course}|{name}\n    {url}" for course, name, url in sorted(pages.values())]
-    return "\n".join(out)
+    """本學期各課程「點名」頁面的連結(用瀏覽器打開即可簽到或看整學期出缺席紀錄)。
+    無法直接查出缺席狀態或今天有沒有點名,請使用者開連結看。"""
+    # The attendance plugin's web service lists today's sessions only for users who may *take*
+    # attendance (teachers), so for a student it always says "none". Don't bring it back.
+    names = await current_courses()
+    contents = await gather_limited(call("core_course_get_contents", courseid=cid) for cid in names)
+    lines, errors = [], []
+    for name, secs in zip(names.values(), contents):
+        if isinstance(secs, Exception):
+            errors.append(f"⚠️ {name}:{redact(secs)}")
+            continue
+        for m in (m for sec in secs for m in sec.get("modules") or [] if m.get("modname") == "attendance"):
+            url = m.get("url") or f"https://{MOODLE_HOST}/mod/attendance/view.php?id={m['id']}"
+            lines.append(f"- {name}|{m.get('name', '點名')}\n    {url}")
+    return "\n".join(lines + errors) or "本學期的課程都沒有點名頁面。"
 
 
 @mcp.custom_route("/health", methods=["GET", "HEAD"])
