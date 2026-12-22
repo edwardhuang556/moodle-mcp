@@ -71,8 +71,9 @@ Render 免費方案閒置約 15 分鐘會休眠,下一次呼叫要等 30–60 �
 
 | Tool | 說明 | 使用的 wsfunction |
 |---|---|---|
-| `list_courses()` | 列出課程與 course_id,分本學期/過去學期(依課程起訖日自動判斷,結束後保留 30 天)。`list_assignments`、`announcements`、`attendance` 預設只查本學期 | `core_webservice_get_site_info`、`core_enrol_get_users_courses` |
+| `list_courses()` | 列出課程與 course_id,分本學期/過去學期(依課程起訖日自動判斷,結束後保留 30 天)。`list_assignments`、`announcements`、`attendance`、`find_materials` 預設只查本學期 | `core_webservice_get_site_info`、`core_enrol_get_users_courses` |
 | `list_materials(course_id)` | 依章節列出模組與檔案(大小、日期)。檔案用短路徑表示(如 `2184562/0/HW1.pdf`),可直接給 `read_file` / `view_page`,完整網址也接受 | `core_course_get_contents` |
+| `find_materials(query="", days=None, course_id=None)` | 跨課程找教材與公告附件:用關鍵字比對章節、活動、公告標題與檔案名稱(不含內文),或列出最近 N 天新增/修改的檔案;單次最多 40 筆。日期是檔案日期,早就上傳、最近才公開的檔案不會算進「最近」 | `core_course_get_contents`、`mod_forum_get_forums_by_courses`、`mod_forum_get_forum_discussions` |
 | `read_file(file_url, page=1, pages=None)` | 下載 PDF / PPTX / PPSX / DOCX 轉文字,每段約 15000 字元(在頁與頁之間切段,並標示涵蓋頁碼);給 `pages`(如 `"12-15"`)則只回傳那幾頁。開頭列出哪些頁有圖片/圖表、手寫內容(文字抽不到或只有 OCR 亂碼),以及**文字可能有誤**的頁(數學字型缺 ToUnicode 造成 `½MR²`→`" # 𝑀𝑅#`、中文字型對照壞掉變成罕見字元亂碼、MathType/方程式編輯器的公式);PDF 文字依座標重組成行(零散片段合併、左右兩欄分開輸出),該頁也會標 `[⚠️ 本頁文字可能有誤…]`;掃描檔會提示改用 `view_page`;PPTX/PPSX 含表格與群組文字;文字 LRU 快取約 50MB | (pluginfile 下載) |
 | `view_page(file_url, pages="1")` | 以圖片看檔案,`pages` 可給 `"3"`、`"3-5"`、`"2,4,7"`,一次最多 5 頁。PDF 會先裁掉白邊再渲染成 JPEG(長邊 1280px,約 1.2–1.6k tokens/頁;圖表、公式、手寫、掃描檔都看得到);PPTX/PPSX 回傳投影片內嵌圖片(單次最多 8 張,透明背景轉白底);png/jpg 等圖片檔直接回傳。原始檔暫存在磁碟(LRU 約 400MB,單檔上限 200MB),不占記憶體 | (pluginfile 下載) |
 | `list_assignments(course_id=None, include_done=False)` | 作業、截止時間(Asia/Taipei)與已交/未交;預設省略已交且已截止的 | `mod_assign_get_assignments`、`mod_assign_get_submission_status` |
@@ -88,7 +89,7 @@ Render 免費方案閒置約 15 分鐘會休眠,下一次呼叫要等 30–60 �
 - Moodle 金鑰可能有期限(看安全性金鑰頁面);失效時工具會提示更新 `MOODLE_TOKEN`。
 - 不支援轉文字的格式:xlsx、md、程式碼等,會回傳檔案連結。DOCX 裡的圖片看不到。
 - 超大檔案(100MB 以上)第一次讀可能要 20 秒以上;若顯示「還在下載中」,再呼叫一次即可。
-- 沒有關鍵字搜尋,也查不到點名出缺席狀態。
+- 搜尋只比對名稱,不搜檔案內文;查不到點名出缺席狀態。
 
 ## 安全設計
 

@@ -14,6 +14,7 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 from collections import OrderedDict
 from datetime import datetime
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -31,6 +32,7 @@ CACHE_LIMIT = 50 * 1024 * 1024          # ~50MB of extracted text
 MAX_DOWNLOAD = 200 * 1024 * 1024        # refuse files larger than 200MB
 DISK_CACHE_LIMIT = 400 * 1024 * 1024    # downloaded files live on disk, not in memory (Render free: 512MB RAM)
 DOWNLOAD_WAIT = 45                      # seconds before telling the caller to retry (download goes on)
+MAX_FOUND = 40                          # results per find_materials call
 ANNOUNCE_CHARS = 2000                   # longer announcements are cut; discussion_id gives the full text
 IMAGE_MAX_EDGE = 1280                   # longest edge of images sent to Claude (~1.5k tokens each)
 MAX_VIEW_PAGES = 5                      # pages (or slides) per view_page call
@@ -183,6 +185,18 @@ def file_line(f: dict, indent: str = "") -> str:
     return f"{indent}• {short_ref(f.get('fileurl'))} ({fmt_size(f.get('filesize'))},{fmt_date(f.get('timemodified'))})"
 
 
+def _squeeze(s: str | None) -> str:
+    """Lower case, full-width -> half-width, no spaces or punctuation: for comparing names."""
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", s or "")).lower()
+
+
+def titled_file_line(title: str | None, f: dict) -> str:
+    """file_line() with the activity title in front, unless the file name already says it."""
+    title = (title or "").strip()
+    same = _squeeze(title) == _squeeze((f.get("filename") or "").rsplit(".", 1)[0])
+    return file_line(f) if same else f"• {title}:{file_line(f)[2:]}"
+
+
 def fmt_size(n) -> str:
     n = float(n or 0)
     for unit in ("B", "KB", "MB", "GB"):
@@ -317,11 +331,7 @@ async def list_materials(course_id: int) -> str:
         for m in mods:
             contents = m.get("contents") or []
             if m.get("modname") == "resource" and len(contents) == 1 and contents[0].get("type") == "file":
-                # The usual case fits on one line; show the title only if the file name doesn't already say it.
-                f, title = contents[0], (m.get("name") or "").strip()
-                stem = (f.get("filename") or "").rsplit(".", 1)[0]
-                same = re.sub(r"[\W_]+", "", title).lower() == re.sub(r"[\W_]+", "", stem).lower()
-                lines.append(file_line(f) if same else f"• {title}:{file_line(f)[2:]}")
+                lines.append(titled_file_line(m.get("name"), contents[0]))   # the usual case fits on one line
                 continue
             lines.append(f"- [{m.get('modname')}] {m.get('name')}")
             for f in contents:
@@ -330,6 +340,72 @@ async def list_materials(course_id: int) -> str:
                 elif f.get("type") == "url":
                     lines.append(f"  • 連結:{f.get('fileurl')}")
     return "\n".join(lines).strip() or "這門課沒有任何模組。"
+
+
+async def _announcement_files(cids: list[int]) -> list[tuple[int, str, dict]] | MoodleError:
+    """(course_id, subject, file) for the attachments of each course's latest 50 announcements."""
+    try:
+        forums = await call("mod_forum_get_forums_by_courses", courseids=cids) if cids else []
+    except MoodleError as e:
+        return e
+    news = [f for f in forums if f.get("type") == "news"]
+    results = await gather_limited(call("mod_forum_get_forum_discussions", forumid=f["id"],
+                                        sortorder=3, page=0, perpage=50) for f in news)
+    if failed := next((r for r in results if isinstance(r, MoodleError)), None):
+        return failed
+    return [(int(f["course"]), d.get("subject") or d.get("name") or "", a)
+            for f, r in zip(news, results) for d in r.get("discussions") or [] for a in d.get("attachments") or []]
+
+
+@mcp.tool()
+@safe_tool
+async def find_materials(query: str = "", days: int | None = None, course_id: int | None = None) -> str:
+    """跨課程找教材與公告附件,不用逐門 list_materials。query:關鍵字,比對章節、活動、公告標題與檔案名稱(不含檔案內文),空格分開的字都要符合。
+    days:只列最近 N 天新增或修改的檔案,新的在前。兩者至少給一個;不給 course_id 則查本學期所有課程。
+    不含作業的附件(用 get_assignment 查)。"""
+    words = [w for w in map(_squeeze, query.split()) if w]
+    if not words and not days:
+        return "請給 query(關鍵字)或 days(最近幾天)。"
+    since = time.time() - max(1, int(days)) * 86400 if days else 0
+    names = await (my_courses() if course_id else current_courses())
+    if course_id:
+        names = {course_id: names.get(course_id, "")}
+    contents, news = await asyncio.gather(
+        gather_limited(call("core_course_get_contents", courseid=cid) for cid in names),
+        _announcement_files(list(names)))
+    found: list[tuple[int, int, str]] = []       # (course_id, file time, line)
+    errors = [f"⚠️ 公告附件:{redact(news)}"] if isinstance(news, Exception) else []
+    for cid, subject, f in [] if isinstance(news, Exception) else news:
+        text, ts = _squeeze(subject) + " " + _squeeze(f.get("filename")), int(f.get("timemodified") or 0)
+        if all(w in text for w in words) and ts >= since:
+            found.append((cid, ts, "• [公告] " + titled_file_line(subject, f)[2:]))
+    for (cid, name), secs in zip(names.items(), contents):
+        if isinstance(secs, Exception):
+            errors.append(f"⚠️ {name or cid}:{redact(secs)}")
+            continue
+        for sec in secs:
+            for m in sec.get("modules") or []:
+                about = _squeeze(sec.get("name")) + " " + _squeeze(m.get("name"))
+                files = [f for f in m.get("contents") or [] if f.get("type") == "file"]
+                for f in files:
+                    text, ts = about + " " + _squeeze(f.get("filename")), int(f.get("timemodified") or 0)
+                    if all(w in text for w in words) and ts >= since:
+                        found.append((cid, ts, titled_file_line(m.get("name"), f)))
+                if not files and not days and all(w in about for w in words):    # links, assignments, ...
+                    link = next((f.get("fileurl") for f in m.get("contents") or []), None) or m.get("url") or ""
+                    found.append((cid, 0, f"• [{m.get('modname')}] {m.get('name')} {link}".rstrip()))
+    total = len(found)
+    if days:
+        found.sort(key=lambda x: -x[1])          # so the cut below keeps the newest of all courses
+    lines = []
+    for cid, name in names.items():
+        if rows := [line for c, _, line in found[:MAX_FOUND] if c == cid]:
+            lines += [f"\n## [{cid}] {name}", *rows]
+    if total > MAX_FOUND:
+        lines.append(f"\n(共 {total} 筆,只列前 {MAX_FOUND} 筆;請加關鍵字或 course_id 縮小範圍)")
+    if not total:
+        lines.append("沒有符合的教材。" + ("只比對名稱、不比對檔案內文;可換同義詞或中英文再試。" if words else ""))
+    return "\n".join(lines + errors).strip()
 
 
 # ---------- file reading ----------
