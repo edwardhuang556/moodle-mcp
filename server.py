@@ -290,7 +290,7 @@ mcp = FastMCP(
 @mcp.tool()
 @safe_tool
 async def list_courses() -> str:
-    """列出我在成大 Moodle 的課程(含 course_id),分本學期與過去學期。其他工具不給 course_id 時只查本學期。"""
+    """列出我在成大 Moodle 的課程(含 course_id),分本學期與過去學期。作業、公告、點名不給 course_id 時只查本學期。"""
     courses = await call("core_enrol_get_users_courses", userid=await my_userid())
     if not courses:
         return "沒有找到任何課程。"
@@ -1238,4 +1238,6 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.WARNING)
     # access_log=False: request paths contain MCP_SECRET and must never be logged.
     uvicorn.run(build_app(), host="0.0.0.0", port=int(os.environ.get("PORT", "8000")),
-                access_log=False, proxy_headers=True, forwarded_allow_ips="*")
+                access_log=False, proxy_headers=True, forwarded_allow_ips="*",
+                # Default is 5s: closing idle connections that Render's proxy is about to reuse can cause a 502.
+                timeout_keep_alive=120)

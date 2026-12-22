@@ -19,6 +19,13 @@ async def check(name, coro):
     return None
 
 
+async def _first_posts(forum_id):
+    found = (await server.call("mod_forum_get_forum_discussions", forumid=forum_id,
+                               sortorder=1, page=0, perpage=1)).get("discussions")
+    if found:
+        return await server.call("mod_forum_get_forum_discussion_posts", discussionid=found[0]["discussion"])
+
+
 async def main():
     if not server.MOODLE_TOKEN:
         raise SystemExit("MOODLE_TOKEN 未設定(請填入 .env)")
@@ -51,6 +58,7 @@ async def main():
             await check("mod_forum_get_forum_discussions",
                         server.call("mod_forum_get_forum_discussions", forumid=news[0]["id"],
                                     sortorder=1, page=0, perpage=3))
+            await check("mod_forum_get_forum_discussion_posts", _first_posts(news[0]["id"]))
         else:
             ROWS.append(("mod_forum_get_forum_discussions", "⏭ 略過", "找不到公告區"))
         assigns = await server.call("mod_assign_get_assignments", courseids=[course_id])
