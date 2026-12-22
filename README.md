@@ -60,6 +60,10 @@ Render 免費方案閒置約 15 分鐘會休眠,喚醒要 30–60 秒,AI 往往�
 
 設定 → 連接器 → 新增自訂連接器,貼上第 3 步的網址。
 
+**Gemini 網頁版**
+
+在 [gemini.google.com](https://gemini.google.com) 的「已連結的應用程式」設定中新增自訂應用程式,貼上第 3 步的網址。
+
 **Gemini CLI**
 
 在終端機執行(換成第 3 步的網址):
@@ -67,10 +71,6 @@ Render 免費方案閒置約 15 分鐘會休眠,喚醒要 30–60 秒,AI 往往�
 ```bash
 gemini mcp add --scope user --transport http moodle "https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET"
 ```
-
-**Gemini 網頁版**
-
-在 [gemini.google.com](https://gemini.google.com) 的「已連結的應用程式」設定中新增自訂應用程式,貼上第 3 步的網址。但依 [Google 官方說明](https://support.google.com/gemini/answer/17209137?hl=en)(2026 年 12 月查詢),這個功能目前只開放給**在美國**、滿 18 歲的個人帳號,學校帳號不能用。看不到選項的話,請改用 Gemini CLI 或 Claude。
 
 接好後問它「列出我的 Moodle 課程」,看到自己的課就完成了 🎉
 
