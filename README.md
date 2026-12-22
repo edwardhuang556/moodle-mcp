@@ -17,8 +17,26 @@
    - `MCP_SECRET`:自己產生的一串隨機字串,**至少 32 字元**,只用英文字母、數字、`-`、`_`(說明見下方)。
 2. 按上面的 **Deploy to Render**,登入 Render 後依指示建立服務,出現環境變數欄位時填入上面兩個值。
    > 顯示「沒有權限在這個 workspace 部署」?代表目前選到的 workspace 不是你自己的。到 [Render Dashboard](https://dashboard.render.com) 左上角選單按 **+ New Workspace** 建一個(選免費的 Hobby)並切換過去,再回來重新按一次 Deploy to Render。
-3. 部署完成後,在 Render 服務頁面左上方會看到網址,例如 `https://moodle-mcp-xxxx.onrender.com`。打開 `https://.../health` 看到空白頁(沒有錯誤)就代表成功。
-4. 在 Claude 新增自訂連接器,URL 填:`https://<你的網址>.onrender.com/mcp/<MCP_SECRET>`。
+3. 等 Render 顯示 **Live**,複製服務頁面上方的網址(像 `https://moodle-mcp-xxxx.onrender.com`)。
+4. 在這個網址後面接上 `/mcp/` 和你的 `MCP_SECRET`,就是要貼到 Claude 的網址:
+
+   ```text
+   https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET
+   └────── Render 給你的網址 ──────┘└ 固定 ┘└ 你自己產生的 ┘
+   ```
+
+5. 在 Claude 的「設定 → 連接器 → 新增自訂連接器」貼上**第 4 步的網址**,然後問 Claude「列出我的 Moodle 課程」,看到自己的課就完成了。
+
+**哪個網址用在哪裡?**
+
+| 網址 | 用途 |
+|---|---|
+| `https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET` | ✅ **貼到 Claude 的只有這個**。等同密碼,不要分享 |
+| `https://moodle-mcp-xxxx.onrender.com/health` | 用瀏覽器測試有沒有活著(空白頁 = 正常),也給 cron-job.org 用 |
+| `https://moodle-mcp-xxxx.onrender.com` | 只是拿來拼上面兩個;直接打開會顯示 Not Found,這是正常的 |
+| `https://dashboard.render.com/...` | Render 後台,不要貼到 Claude |
+
+連不上時先檢查:有沒有漏掉 `/mcp/`、`MCP_SECRET` 前後有沒有多空格、是不是和 Render 裡填的一模一樣。
 
 ### 更新到新版
 
