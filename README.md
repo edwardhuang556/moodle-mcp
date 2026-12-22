@@ -1,72 +1,78 @@
 # moodle-mcp
 
-讓 Claude 透過遠端 MCP(streamable HTTP)**唯讀**存取成大 Moodle 的課程、講義、作業與行事曆。
+讓 Claude、Gemini 等支援遠端 MCP(streamable HTTP)的 AI **唯讀**存取成大 Moodle 的課程、講義、作業與行事曆。
 
 每個人用**自己的** Moodle 金鑰、部署在**自己的** Render 上,資料不會經過別人的伺服器。
-
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/edwardhuang556/moodle-mcp)
 
 > ⚠️ 這不是成大官方工具。Moodle 金鑰等同你的帳號存取權,請自己保管好;使用前請自行確認符合學校規範。作者不對使用結果負責。
 
 ## 快速部署(約 10 分鐘)
 
-需要:GitHub 帳號、[Render](https://render.com) 帳號(免費方案即可)、[cron-job.org](https://cron-job.org) 帳號(免費)。
+需要三個免費帳號:GitHub、[Render](https://render.com)、[cron-job.org](https://cron-job.org)。
 
-1. 先準備兩個值:
-   - `MOODLE_TOKEN`:你自己的 Moodle 金鑰(Moodle → 偏好設定 → 安全性金鑰 → 「Moodle mobile web service」)。
-   - `MCP_SECRET`:自己產生的一串隨機字串,**至少 32 字元**,只用英文字母、數字、`-`、`_`(說明見下方)。
-2. 按上面的 **Deploy to Render**,登入 Render 後依指示建立服務,出現環境變數欄位時填入上面兩個值。
-   > 顯示「沒有權限在這個 workspace 部署」?代表目前選到的 workspace 不是你自己的。到 [Render Dashboard](https://dashboard.render.com) 左上角選單按 **+ New Workspace** 建一個(選免費的 Hobby)並切換過去,再回來重新按一次 Deploy to Render。
-3. 等 Render 顯示 **Live**,複製服務頁面上方的網址(像 `https://moodle-mcp-xxxx.onrender.com`)。
-4. 在這個網址後面接上 `/mcp/` 和你的 `MCP_SECRET`,就是要貼到 Claude 的網址:
+### 1. 準備兩個值
 
-   ```text
-   https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET
-   └────── Render 給你的網址 ──────┘└ 固定 ┘└ 你自己產生的 ┘
-   ```
+**`MOODLE_TOKEN`:你的 Moodle 金鑰**
 
-5. 在 Claude 的「設定 → 連接器 → 新增自訂連接器」貼上**第 4 步的網址**,然後問 Claude「列出我的 Moodle 課程」,看到自己的課就代表連線成功。
-6. **設定 cron-job.org 定時戳(免費方案必做)**,步驟見下方[避免休眠](#避免休眠)。沒做的話,服務閒置約 15 分鐘就會休眠,之後 Claude 會連不上。
+到 Moodle → 偏好設定 → 安全性金鑰,複製「Moodle mobile web service」那一個。
 
-**哪個網址用在哪裡?**
+**`MCP_SECRET`:你自己取的一組長密碼**
 
-| 網址 | 用途 |
-|---|---|
-| `https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET` | ✅ **貼到 Claude 的只有這個**。等同密碼,不要分享 |
-| `https://moodle-mcp-xxxx.onrender.com/health` | 用瀏覽器測試有沒有活著(空白頁 = 正常),也給 cron-job.org 用 |
-| `https://moodle-mcp-xxxx.onrender.com` | 只是拿來拼上面兩個;直接打開會顯示 Not Found,這是正常的 |
-| `https://dashboard.render.com/...` | Render 後台,不要貼到 Claude |
+伺服器放在公開網路上,這組密碼會藏在網址裡,只有知道完整網址的人才連得到。它不是 Moodle 給的,自己隨便產生一組就好:**至少 32 字元,只能用英文字母、數字、`-`、`_`**。選一種方式產生:
 
-連不上時先檢查:有沒有漏掉 `/mcp/`、`MCP_SECRET` 前後有沒有多空格、是不是和 Render 裡填的一模一樣。如果是「之前能用、隔一陣子就連不上」,多半是服務休眠了:先用瀏覽器打開 `/health` 等它載入完再試,並確認 cron-job.org 有在跑。
+- **密碼管理器**(iCloud 鑰匙圈、Bitwarden、1Password 等):產生 40 字元、不含其他符號的密碼。
+- **Windows**:打開 PowerShell,貼上 `"$(New-Guid)$(New-Guid)"`
+- **Mac / Linux**:打開終端機,貼上 `openssl rand -hex 32`
 
-### 更新到新版
+把這兩個值先存在安全的地方,下一步會用到。
 
-用按鈕部署的服務**不會**自動更新。想更新時,到 Render 的服務頁面按 **Manual Deploy → Deploy latest commit**。
+### 2. 部署到 Render
 
-### MCP_SECRET 是什麼?
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/edwardhuang556/moodle-mcp)
 
-它是**藏在網址裡的密碼**。這個伺服器放在公開網路上,任何人都連得到;只有網址最後那段跟 `MCP_SECRET` 完全一樣,才會回應,其他路徑一律 404。所以:
+按上面的按鈕,登入 Render,在環境變數欄位填入剛剛的兩個值。等到顯示 **Live**,複製服務頁面上方的網址(像 `https://moodle-mcp-xxxx.onrender.com`)。
 
-- 它不是 Moodle 給的,是你**自己隨便產生**的長亂碼,越長越難猜。
-- 知道完整連接器網址的人,就能用你的身分讀你的 Moodle,**不要分享出去**。外洩就換一個新的(見最下方)。
+> 顯示「沒有權限在這個 workspace 部署」?到 [Render Dashboard](https://dashboard.render.com) 左上角選單按 **+ New Workspace** 建一個(選免費的 Hobby)並切換過去,再重新按一次按鈕。
 
-產生方式(任選一種):
+### 3. 組出連接器網址
 
-- 用密碼管理器(1Password、Bitwarden、iCloud 鑰匙圈)產生 40 字元、不含符號的密碼。
-- 終端機:`python3 -c "import secrets; print(secrets.token_urlsafe(32))"` 或 `openssl rand -hex 32`。
+在 Render 網址後面接上 `/mcp/` 和你的 `MCP_SECRET`:
 
-### 避免休眠
+```text
+https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET
+```
 
-Render 免費方案閒置約 15 分鐘會休眠,喚醒要 30–60 秒,Claude 的呼叫往往等不到它醒來就失敗。所以**用免費方案時這一步是必要的**(付費方案不會休眠,可跳過):用免費的定時服務每 10 分鐘戳一次 `/health`,讓它保持清醒。
+⚠️ 這個網址等同密碼:拿到的人就能用你的身分讀你的 Moodle,**不要分享出去**。
 
-1. 到 [cron-job.org](https://cron-job.org) 註冊帳號。
-2. **Create cronjob**:
-   - URL:`https://<你的網址>.onrender.com/health`(**不要**填 `/mcp/...` 那個網址,免得把 secret 交給第三方)
-   - Execution schedule:Every 10 minutes
-3. 存檔,之後在 History 看到回應 200 就成功了。
+### 4. 設定定時喚醒(免費方案必做)
 
-> 注意:Render 免費方案每月共有 750 小時,一個服務全天候開著約 744 小時;如果你還有其他免費服務也一直醒著,時數可能不夠用。
+Render 免費方案閒置約 15 分鐘會休眠,喚醒要 30–60 秒,AI 往往等不到就連線失敗,所以要定時戳它:
 
+1. 登入 [cron-job.org](https://cron-job.org),按 **Create cronjob**。
+2. URL 填 `https://moodle-mcp-xxxx.onrender.com/health`(換成你的網址;**不要**填含 `MCP_SECRET` 的那個)。
+3. Execution schedule 選 **Every 10 minutes**,存檔。之後在 History 看到 200 就成功了。
+
+> Render 免費額度是每月 750 小時,一個服務全天開著約用 744 小時;同一個 workspace 還有其他免費服務一直醒著的話,時數可能不夠。
+
+### 5. 接到你的 AI
+
+**Claude**
+
+設定 → 連接器 → 新增自訂連接器,貼上第 3 步的網址。
+
+**Gemini CLI**
+
+在終端機執行(換成第 3 步的網址):
+
+```bash
+gemini mcp add --scope user --transport http moodle "https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET"
+```
+
+**Gemini 網頁版**
+
+在 [gemini.google.com](https://gemini.google.com) 的「已連結的應用程式」設定中新增自訂應用程式,貼上第 3 步的網址。但依 [Google 官方說明](https://support.google.com/gemini/answer/17209137?hl=en)(2026 年 12 月查詢),這個功能目前只開放給**在美國**、滿 18 歲的個人帳號,學校帳號不能用。看不到選項的話,請改用 Gemini CLI 或 Claude。
+
+接好後問它「列出我的 Moodle 課程」,看到自己的課就完成了 🎉
 
 ## Tools
 
@@ -83,6 +89,26 @@ Render 免費方案閒置約 15 分鐘會休眠,喚醒要 30–60 秒,Claude 的
 | `announcements(course_id=None, limit=10, discussion_id=None)` | 公告區最新討論串(標題、發文者、時間、內文、附件);超過 2000 字會截斷,給 `discussion_id` 讀全文與回覆 | `mod_forum_get_forums_by_courses`、`mod_forum_get_forum_discussions`、`mod_forum_get_forum_discussion_posts` |
 | `attendance()` | 本學期每門課「點名」頁面的連結(可做成手機捷徑)。點名外掛的 web service 只對老師開放今日場次,學生查不到,所以不提供出缺席狀態 | `core_course_get_contents` |
 | `upcoming_events(days=14)` | 未來 N 天的待辦事件(例如作業截止)。寫在公告裡的考試日期不會出現,要查 `announcements` | `core_calendar_get_action_events_by_timesort` |
+
+## 疑難排解與更新
+
+**連不上?**
+
+- 檢查網址有沒有漏掉 `/mcp/`、`MCP_SECRET` 前後有沒有多空格、是不是和 Render 裡填的一模一樣。
+- 之前能用、隔一陣子就連不上:多半是服務休眠了。用瀏覽器打開 `/health` 等它載入完再試,並確認 cron-job.org 有在跑。
+
+**各個網址的用途**
+
+| 網址 | 用途 |
+|---|---|
+| `https://moodle-mcp-xxxx.onrender.com/mcp/你的MCP_SECRET` | 貼到 AI 的**只有這個**。等同密碼,不要分享 |
+| `https://moodle-mcp-xxxx.onrender.com/health` | 給 cron-job.org 用,也可以用瀏覽器測試有沒有活著(空白頁 = 正常) |
+| `https://moodle-mcp-xxxx.onrender.com` | 只是拿來拼上面兩個;直接打開會顯示 Not Found,這是正常的 |
+| `https://dashboard.render.com/...` | Render 後台,不要貼到 AI |
+
+**更新到新版**
+
+用按鈕部署的服務**不會**自動更新。到 Render 的服務頁面按 **Manual Deploy → Deploy latest commit**。
 
 ## 換學期與已知限制
 
@@ -112,15 +138,13 @@ cp .env.example .env      # 填入 MOODLE_TOKEN 與 MCP_SECRET
 .venv/bin/python server.py        # http://localhost:8000/mcp/<MCP_SECRET>
 ```
 
-產生 secret:`python3 -c "import secrets; print(secrets.token_urlsafe(32))"`
-
-MOODLE_TOKEN 取得方式:Moodle → 偏好設定 → 安全性金鑰 → 「Moodle mobile web service」。
+兩個值的取得方式見[準備兩個值](#1-準備兩個值)。
 
 ## Token 外洩時
 
 1. Moodle → 偏好設定 → 安全性金鑰 → 對該金鑰按「歸零」。
 2. 把新的 token 更新到 Render 的環境變數(Render 會自動重新部署)。
-3. 如果是 `MCP_SECRET` 外洩:產生新的,更新 Render 環境變數,並在 claude.ai 更新連接器 URL。
+3. 如果是 `MCP_SECRET` 外洩:產生新的,更新 Render 環境變數,並更新 Claude / Gemini 裡的連接器網址。
 
 ## License
 
