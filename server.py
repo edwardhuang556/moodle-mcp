@@ -38,6 +38,9 @@ IMAGE_MAX_EDGE = 1280                   # longest edge of images sent to Claude 
 MAX_VIEW_PAGES = 5                      # pages (or slides) per view_page call
 MAX_VIEW_IMAGES = 8                     # embedded pictures per view_page call for PPTX
 IMAGE_EXTS = ("png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp")
+TEXT_EXTS = frozenset("""txt md markdown rst csv tsv log json yaml yml toml ini cfg conf xml html css js ts
+    c h cc cpp cxx hpp hh py ipynb java go rs rb pl lua sh bash zsh sql r m tex s asm v sv cmake mk makefile
+    dockerfile diff patch gitignore""".split())      # a file without extension is looked up by its name
 
 # Only read-only web service functions may ever be called.
 ALLOWED_FUNCTIONS = frozenset({
@@ -291,7 +294,7 @@ def safe_tool(fn):
 
 mcp = FastMCP(
     "ncku-moodle",
-    instructions="唯讀存取成大 Moodle:課程、講義、作業(含繳交狀態)、成績、公告與行事曆。先用 list_courses 取得 course_id。",
+    instructions="唯讀存取成大 Moodle:課程、講義、作業(含繳交狀態)、我交出去的檔案內容、成績、公告與行事曆。先用 list_courses 取得 course_id。",
     host="0.0.0.0",
     port=int(os.environ.get("PORT", "8000")),
     streamable_http_path=f"/mcp/{MCP_SECRET}",
@@ -445,6 +448,17 @@ def _disk_put(key: str, path: str, size: int) -> None:
         _, (old, old_size) = _disk_cache.popitem(last=False)
         _disk_bytes -= old_size
         os.unlink(old)
+
+
+def _drop_cached(key: str) -> None:
+    """Forget a file, and everything read out of it if it's a zip."""
+    global _cache_bytes, _disk_bytes
+    for k in [k for k in _cache if k == key or k.startswith(key + "!/")]:
+        _cache_bytes -= len(_cache.pop(k)[1].encode())
+    for k in [k for k in _disk_cache if k == key or k.startswith(key + "!/")]:
+        path, size = _disk_cache.pop(k)
+        _disk_bytes -= size
+        os.unlink(path)
 
 
 def _open_pptx(path: str):
@@ -738,7 +752,7 @@ def _blob_to_jpeg(blob: bytes) -> bytes:
 
 def _extract(filename: str, path: str) -> tuple[str, str] | None:
     """Returns (text, header); header lists warnings and pages that need view_page."""
-    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    ext = filename.lower().rsplit(".", 1)[-1]       # "Makefile" -> "makefile"
     if ext == "pdf":
         import pymupdf
         with pymupdf.open(path, filetype="pdf") as doc:
@@ -786,11 +800,118 @@ def _extract(filename: str, path: str) -> tuple[str, str] | None:
                 parts.append(" | ".join(c.text for c in row.cells))
         text = "\n".join(parts)
         n_img = sum(1 for r in doc.part.rels.values() if "image" in r.reltype)
-        header = f"🖼️ 這份文件含 {n_img} 張圖片,目前無法顯示(DOCX 不支援 view_page)。" if n_img else ""
+        header = f"🖼️ 這份文件含 {n_img} 張圖片,用 view_page 看(pages 是第幾張圖,一次最多 5 張)。" if n_img else ""
         if not text.replace("|", "").strip():
             header = f"{EMPTY_WARNING}\n{header}".strip()
         return text, header
+    if ext in TEXT_EXTS:
+        with open(path, "rb") as f:
+            return _decode_text(f.read()), ""
     return None
+
+
+def _decode_text(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    for enc in ("utf-8-sig", "cp950"):               # cp950: files saved as Big5 on Chinese Windows
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+def _zip_members(z) -> dict:
+    """{readable name: ZipInfo} without folders and macOS clutter. Zips made on Windows may store
+    names as Big5 without saying so; zipfile then decodes them as cp437 (mojibake)."""
+    out = {}
+    for info in z.infolist():
+        name = info.filename
+        if not info.flag_bits & 0x800:
+            try:
+                name = _decode_text(name.encode("cp437")).replace("\\", "/")
+            except UnicodeEncodeError:
+                pass
+        name = unicodedata.normalize("NFC", name)
+        if not (info.is_dir() or name.startswith("__MACOSX/") or name.rsplit("/", 1)[-1] == ".DS_Store"):
+            out[name] = info
+    return out
+
+
+def _open_zip(path: str):
+    import zipfile
+    try:
+        return zipfile.ZipFile(path)
+    except zipfile.BadZipFile:
+        raise MoodleError("這個 zip 打不開:檔案損毀,或其實不是 zip 格式") from None
+
+
+def _zip_listing(ref: str, path: str) -> tuple[str, str]:
+    with _open_zip(path) as z:
+        members = _zip_members(z)
+    lines = [f"• {ref}!/{name} ({fmt_size(i.file_size)}{',有密碼,無法讀取' if i.flag_bits & 1 else ''})"
+             for name, i in members.items()]
+    return "\n".join(lines), (f"壓縮檔內有 {len(lines)} 個檔案,整串路徑可直接交給 read_file / view_page"
+                              "(影片等其他格式只能確認檔案存在):" if lines else "⚠️ 這個壓縮檔是空的。")
+
+
+def _unzip_member(path: str, inner: str) -> tuple[str, int]:
+    """Extract one file to the temp folder under a random name; returns (path, size)."""
+    import zipfile
+    with _open_zip(path) as z:
+        info = _zip_members(z).get(unicodedata.normalize("NFC", inner))
+        if info is None:
+            raise MoodleError(f"壓縮檔裡沒有「{inner}」,請先用 read_file 讀壓縮檔本身看清單")
+        if info.flag_bits & 1:
+            raise MoodleError(f"「{inner}」有密碼保護,無法讀取")
+        fd, out_path = tempfile.mkstemp(dir=_tmpdir.name)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as out, z.open(info) as src:
+                while chunk := src.read(1 << 20):
+                    size += len(chunk)
+                    if size > MAX_DOWNLOAD:           # don't trust the size the zip declares
+                        raise MoodleError(f"「{inner}」解壓縮後超過 {MAX_DOWNLOAD // 2**20}MB,不處理")
+                    out.write(chunk)
+        except BaseException as e:
+            os.unlink(out_path)
+            if isinstance(e, (zipfile.BadZipFile, NotImplementedError, EOFError)) or type(e).__name__ == "error":
+                raise MoodleError(f"「{inner}」解壓縮失敗,檔案可能損毀:{e}") from None
+            raise
+    return out_path, size
+
+
+def _split_member(ref: str) -> tuple[str, str] | None:
+    """"…/hw.zip!/src/main.c" -> ("…/hw.zip", "src/main.c"); None if not inside a zip."""
+    m = re.fullmatch(r"(?is)(.+\.zip)!/(.+)", ref.strip())
+    return (m[1], m[2]) if m else None
+
+
+def _file_key(ref: str) -> tuple[str, str]:
+    """(cache key, file name) of a Moodle file or a file inside a zip."""
+    from urllib.parse import unquote
+    if member := _split_member(ref):
+        return f"{_file_key(member[0])[0]}!/{member[1]}", member[1].rsplit("/", 1)[-1]
+    clean = _normalize_url(ref)[0]
+    return clean, unquote(clean.split("?")[0].rsplit("/", 1)[-1])
+
+
+async def _fetch(ref: str) -> str:
+    """Local path of a Moodle file or a file inside a zip."""
+    if not MOODLE_TOKEN:
+        raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
+    member = _split_member(ref)
+    if not member:
+        return await _download(*_normalize_url(ref))
+    key = _file_key(ref)[0]
+    if key not in _disk_cache:
+        path, size = await _run_heavy(_unzip_member, await _fetch(member[0]), member[1])
+        if key in _disk_cache:                       # a parallel call was faster
+            os.unlink(path)
+        else:
+            _disk_put(key, path, size)
+    _disk_cache.move_to_end(key)
+    return _disk_cache[key][0]
 
 
 def _normalize_url(file_url: str) -> tuple[str, str]:
@@ -867,28 +988,21 @@ async def _download_to_disk(clean: str, download: str) -> str:
 @mcp.tool()
 @safe_tool
 async def read_file(file_url: str, page: int = 1, pages: str | int | None = None) -> str:
-    """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX),每段約 15000 字元,page 是第幾段。file_url 用其他工具列出的檔案路徑(完整網址也行)。
+    """下載 Moodle 檔案並轉成文字(PDF/PPTX/PPSX/DOCX、程式碼與純文字檔;ZIP 會列出裡面的檔案),每段約 15000 字元,page 是第幾段。file_url 用其他工具列出的檔案路徑(完整網址也行)。
     開頭會列出哪些頁有圖片/手寫內容或文字可能有誤;需要時用 view_page 看圖。
     已知要看哪幾頁時給 pages(例如 "12-15"、"3,7"),只回傳那些 PDF 頁/投影片,比較省。"""
-    clean, download = _normalize_url(file_url)
-    if not MOODLE_TOKEN:
-        raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
-    filename = clean.split("?")[0].rsplit("/", 1)[-1]
-    cached = _cache_get(clean)
+    key, filename = _file_key(file_url)
+    cached = _cache_get(key)
     if cached is None:
-        from urllib.parse import unquote
-        filename = unquote(filename)
         ext = filename.lower().rsplit(".", 1)[-1]
         if ext in IMAGE_EXTS:
             return f"《{filename}》是圖片檔,請用 view_page(file_url) 直接看圖。"
-        if ext not in ("pdf", "pptx", "ppsx", "docx"):
-            return f"不支援轉文字的格式:{filename}\n連結:{clean}"
-        path = await _download(clean, download)
-        result = await _run_heavy(_extract, filename, path)
-        if result is None:
-            return f"不支援轉文字的格式:{filename}\n連結:{clean}"
-        cached = (filename, *result)
-        _cache_put(clean, cached)
+        if ext not in {"pdf", "pptx", "ppsx", "docx", "zip"} | TEXT_EXTS:
+            return f"不支援轉文字的格式:{filename}\n連結:{key}"
+        path = await _fetch(file_url)
+        cached = (filename, *(await _run_heavy(_zip_listing, file_url.strip(), path) if ext == "zip"
+                              else await _run_heavy(_extract, filename, path)))
+        _cache_put(key, cached)
     filename, text, header = cached
     if pages is not None and str(pages).strip():
         blocks = re.split(r"\n\n(?=--- (?:第|投影片) \d+)", text)
@@ -969,6 +1083,23 @@ def _render_view(ext: str, path: str, pages: str | int) -> tuple[list, int, list
                 jpg = _to_jpeg(pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False))
                 out += [f"--- 第 {n} 頁 ---", Image(data=jpg, format="jpeg")]
         unit = "頁"
+    elif ext == "docx":
+        import zipfile
+        with zipfile.ZipFile(path) as z:
+            media = sorted((n for n in z.namelist() if n.startswith("word/media/")),
+                           key=lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)])
+            total = len(media)
+            if not total:
+                raise MoodleError("這份 DOCX 沒有圖片,文字請用 read_file")
+            nums = _parse_pages(pages, total)
+            shown = nums[:MAX_VIEW_PAGES]
+            for n in shown:
+                out.append(f"--- 圖片 {n} ---")
+                try:
+                    out.append(Image(data=_blob_to_jpeg(z.read(media[n - 1])), format="jpeg"))
+                except Exception:  # noqa: BLE001  (EMF/WMF)
+                    out.append("(圖片格式無法轉換)")
+        unit = "張圖"
     else:
         slides = _open_pptx(path).slides
         total = len(slides)
@@ -1003,22 +1134,17 @@ def _render_view(ext: str, path: str, pages: str | int) -> tuple[list, int, list
 async def view_page(file_url: str, pages: str | int = "1"):
     """以圖片檢視 Moodle 檔案,看得到圖表、公式、手寫解答、掃描檔。pages 是 PDF 頁碼或投影片編號:
     "3"、"3-5"、"2,4,7",一次最多 5 頁(不是 read_file 的段落編號)。
-    PDF 會整頁渲染成圖;PPTX/PPSX 只回傳投影片內嵌的圖片(文字請用 read_file);圖片檔(png/jpg…)直接回傳,pages 不用給。"""
-    from urllib.parse import unquote
-    import pymupdf
-    clean, download = _normalize_url(file_url)
-    if not MOODLE_TOKEN:
-        raise MoodleError("伺服器尚未設定 MOODLE_TOKEN 環境變數")
-    filename = unquote(clean.split("?")[0].rsplit("/", 1)[-1])
+    PDF 會整頁渲染成圖;PPTX/PPSX 只回傳投影片內嵌的圖片,DOCX 也是(pages 是第幾張圖),文字請用 read_file;圖片檔(png/jpg…)直接回傳,pages 不用給。"""
+    key, filename = _file_key(file_url)
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-    if ext not in ("pdf", "pptx", "ppsx") + IMAGE_EXTS:
-        return f"view_page 只支援 PDF / PPTX / PPSX 與圖片檔:{filename}"
-    path = await _download(clean, download)
+    if ext not in ("pdf", "pptx", "ppsx", "docx") + IMAGE_EXTS:
+        return f"view_page 只支援 PDF / PPTX / PPSX / DOCX 與圖片檔:{filename}(壓縮檔、程式碼請用 read_file)"
+    path = await _fetch(file_url)
     if ext in IMAGE_EXTS:
         try:
             jpg = await _run_heavy(lambda: _blob_to_jpeg(open(path, "rb").read()))
         except Exception:  # noqa: BLE001
-            return f"《{filename}》圖片格式無法轉換。連結:{clean}"
+            return f"《{filename}》圖片格式無法轉換。連結:{key}"
         return [f"《{filename}》", Image(data=jpg, format="jpeg")]
     out, total, nums, shown, unit = await _run_heavy(_render_view, ext, path, pages)
     head = f"《{filename}》共 {total} {unit},顯示第 {_page_ranges(shown)} {unit}"
@@ -1082,7 +1208,9 @@ def _file_lines(files: list | None) -> list[str]:
 @mcp.tool()
 @safe_tool
 async def get_assignment(assign_id: int) -> str:
-    """讀取一份作業:題目說明(保留連結)、題目附件、我的繳交狀態(是否已交、遲交、分數、老師回饋)。
+    """讀取一份作業:題目說明(保留連結)、題目附件、我的繳交狀態(是否已交、遲交、分數、老師回饋)、我交出去的檔案與線上文字。
+    使用者要確認交出去的東西對不對時:先用這個工具(重新繳交後也要再呼叫一次,才會讀到新版),再用 read_file / view_page
+    打開「我交的內容」列出的檔案,對照題目的格式、檔名與內容要求逐項檢查。
     assign_id 見 list_assignments 的 [數字];附件路徑可直接交給 read_file / view_page。"""
     courses = await my_courses()
     data, status = await asyncio.gather(
@@ -1114,7 +1242,7 @@ async def get_assignment(assign_id: int) -> str:
         out += ["", "⚠️ 這份作業沒有任何說明文字或附件可讀,請到作業頁面確認。"]
     out += ["", "## 我的繳交狀態"]
     out += ([f"⚠️ 查不到:{redact(status)}"] if isinstance(status, BaseException)
-            else _status_lines(status, a))
+            else _status_lines(status, a) + _submitted_lines(status))
     return "\n".join(out)
 
 
@@ -1150,6 +1278,39 @@ def _status_lines(s: dict, a: dict) -> list[str]:
         f"老師回饋:{chr(10).join(comments) or '(無)'}",
     ]
     return [f"- {x}" for x in lines]
+
+
+_submitted_seen: dict[str, tuple] = {}      # submitted file -> (timemodified, size) when last listed
+
+
+def _submitted_lines(s: dict) -> list[str]:
+    """What I handed in: files (paths work with read_file / view_page) and online text."""
+    la = s.get("lastattempt") or {}
+    files, texts, draft = [], [], False
+    for sub in (la.get("submission"), la.get("teamsubmission")):
+        for p in (sub or {}).get("plugins") or []:
+            if p.get("type") == "comments":
+                continue
+            found = [f for area in p.get("fileareas") or [] for f in area.get("files") or []
+                     if f.get("filename") not in (None, ".")]
+            text = [t for ef in p.get("editorfields") or [] if (t := html_to_text(ef.get("text"), keep_links=True))]
+            files += [f for f in found if f not in files]
+            texts += [t for t in text if t not in texts]
+            draft |= bool(found or text) and sub.get("status") == "draft"
+    for f in files:
+        # A resubmitted file keeps its URL, so a cached copy may be the old version.
+        key, version = _file_key(f["fileurl"])[0], (f.get("timemodified"), f.get("filesize"))
+        if _submitted_seen.get(key) != version:
+            _drop_cached(key)
+            _submitted_seen[key] = version
+    out = ["", "## 我交的內容"]
+    if draft:
+        out.append("⚠️ 目前只是草稿,還沒正式送出,要到作業頁面按「送出作業」才算繳交。")
+    if files:
+        out += ["檔案(可用 read_file / view_page 讀取):", *_file_lines(files)]
+    for t in texts:
+        out.append(f"線上文字(不含空白共 {len(re.sub(r'\s', '', t))} 字元):\n{t}")
+    return out if files or texts else out + ["(沒有檔案或線上文字)"]
 
 
 def _num(v) -> str:
