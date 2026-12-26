@@ -64,6 +64,8 @@ Render 免費方案閒置約 15 分鐘會休眠,喚醒要 30–60 秒,AI 往往�
 
 在 [gemini.google.com](https://gemini.google.com) 的「已連結的應用程式」設定中新增自訂應用程式,貼上第 3 步的網址。
 
+> Gemini 可能看不到 `view_page` 的圖片:[有人回報](https://github.com/mingzi206-gh/GemBridge/issues/1) Gemini 網頁版只把工具回傳的文字交給模型。要看圖表、公式、手寫或掃描檔時,請改用 Claude,或下載檔案後直接上傳給 Gemini。
+
 接好後問它「列出我的 Moodle 課程」,看到自己的課就完成了 🎉
 
 ## Tools
